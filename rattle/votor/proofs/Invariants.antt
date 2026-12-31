@@ -1,0 +1,76 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each loop keeps.
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌≤◌
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.votor.crate.given use
+    impl-VotorCore-check_pending_blocks-given, impl-VotorCore-handle_blockstore_event-given,
+    impl-VotorCore-handle_pool_event-given, impl-VotorCore-handle_timeout-given,
+    impl-VotorCore-try_skip_window-given
+from Rattle.votor.specs use pool_excuse, unexcused
+from Rattle.votor.specs use Inv, first_unpruned
+from std.Path use ◌≡◌
+
+-- The invariant, the finalized slot, and slots from the window's first one on are kept.
+abbrev pub impl-VotorCore-try_skip_window {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → (generics : _)
+    → (ghosts : _)
+    → impl-VotorCore-try_skip_window-given {𝓁, _} generics ghosts
+impl-VotorCore-try_skip_window generics ghosts = record {
+  loop-i = λ now.
+    Inv now.self.old (generics.F-Effects.history now.fx.old) ghosts.excused
+    × (now.self.old.highest_final_cert_slot ≡ now.args.self.old.highest_final_cert_slot)
+    × (first_unpruned now.self.old ≤ now.start);
+}
+
+-- The invariant and the finalized slot are kept while the pending blocks are tried.
+abbrev pub impl-VotorCore-check_pending_blocks {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → (generics : _)
+    → impl-VotorCore-check_pending_blocks-given {𝓁, _} generics
+impl-VotorCore-check_pending_blocks generics = record {
+  loop-slot = λ now. ⊤;
+  loop-slot-2 = λ now.
+    Inv now.self.old (generics.F-Effects.history now.fx.old) unexcused
+    × (now.self.old.highest_final_cert_slot ≡ now.args.self.old.highest_final_cert_slot);
+}
+
+-- A window skipped on a timeout or an invalid block has no excuse.
+
+abbrev pub impl-VotorCore-handle_timeout {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → (generics : _)
+    → impl-VotorCore-handle_timeout-given {𝓁} generics
+impl-VotorCore-handle_timeout generics = record {
+  try_skip_window-ghosts = λ p. record { excused = unexcused };
+  try_skip_window-then-not-has_voted-ghosts = λ p. record { excused = unexcused };
+}
+
+abbrev pub impl-VotorCore-handle_blockstore_event {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → (generics : _)
+    → impl-VotorCore-handle_blockstore_event-given {𝓁} generics
+impl-VotorCore-handle_blockstore_event generics = record {
+  try_skip_window-ghosts = λ p. record { excused = unexcused };
+}
+
+-- A window skipped after a fallback vote excuses that vote's slot.
+
+abbrev pub impl-VotorCore-handle_pool_event {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → (generics : _)
+    → impl-VotorCore-handle_pool_event-given {𝓁} generics
+impl-VotorCore-handle_pool_event generics = record {
+  try_skip_window-ghosts = λ p. record { excused = pool_excuse p.event };
+  try_skip_window-in-SafeToSkip-ghosts = λ p. record { excused = pool_excuse p.event };
+}

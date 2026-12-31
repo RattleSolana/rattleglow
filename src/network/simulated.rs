@@ -122,7 +122,6 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::crypto::signature::SecretKey;
     use crate::network::localhost_ip_sockaddr;
     use crate::shredder::{
         DATA_SHREDS, MAX_DATA_PER_SLICE, RegularShredder, Shred, Shredder, TOTAL_SHREDS,
@@ -170,8 +169,6 @@ mod tests {
 
         // create 2 slices
         let mut shredder = RegularShredder::default();
-        let mut rng = rand::rng();
-        let sk = SecretKey::new(&mut rng);
         let mut shreds = Vec::new();
         let final_slice_index = SliceIndex::new_for_test(1);
         for slice_index in final_slice_index.until() {
@@ -182,7 +179,7 @@ mod tests {
                 is_last: slice_index == final_slice_index,
             };
             let slice = Slice::from_parts(header, payload);
-            let slice_shreds = shredder.shred(&slice, &sk).unwrap();
+            let slice_shreds = shredder.shred(&slice).unwrap();
             shreds.extend(slice_shreds);
         }
 
@@ -234,8 +231,6 @@ mod tests {
 
         // create a full block (1024 slices)
         let mut shredder = RegularShredder::default();
-        let mut rng = rand::rng();
-        let sk = SecretKey::new(&mut rng);
         let mut shreds = Vec::new();
         let final_slice_index = SliceIndex::new_for_test(1023);
         for slice_index in final_slice_index.until() {
@@ -246,7 +241,7 @@ mod tests {
                 is_last: slice_index == final_slice_index,
             };
             let slice = Slice::from_parts(header, payload);
-            let slice_shreds = shredder.shred(&slice, &sk).unwrap();
+            let slice_shreds = shredder.shred(&slice).unwrap();
             shreds.extend(slice_shreds);
         }
 
@@ -296,8 +291,6 @@ mod tests {
 
         // create a full block (1024 slices)
         let mut shredder = RegularShredder::default();
-        let mut rng = rand::rng();
-        let sk = SecretKey::new(&mut rng);
         let mut shreds = Vec::new();
         let final_slice_index = SliceIndex::new_for_test(1023);
         for slice_index in final_slice_index.until() {
@@ -308,7 +301,7 @@ mod tests {
                 is_last: slice_index == final_slice_index,
             };
             let slice = Slice::from_parts(header, payload);
-            let slice_shreds = shredder.shred(&slice, &sk).unwrap();
+            let slice_shreds = shredder.shred(&slice).unwrap();
             shreds.extend(slice_shreds);
         }
 

@@ -1,0 +1,5 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The default tactic tries each goal that no file here answers.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

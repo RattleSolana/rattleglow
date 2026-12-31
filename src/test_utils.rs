@@ -3,6 +3,8 @@
 
 //! Utility types and functions for tests and benchmarks.
 
+#![expect(clippy::arithmetic_side_effects, reason = "test helpers")]
+
 use std::sync::Arc;
 
 use rand::prelude::*;
@@ -10,8 +12,9 @@ use wincode::{SchemaRead, SchemaWrite};
 
 use crate::all2all::TrivialAll2All;
 use crate::consensus::{ConsensusMessage, EpochInfo};
-use crate::crypto::aggsig::SecretKey;
+use crate::crypto::ax::{AxClusterTag, AxSigner};
 use crate::crypto::merkle::{BlockHash, DoubleMerkleTree, GENESIS_BLOCK_HASH};
+use crate::crypto::relay::RelayPublicKey;
 use crate::crypto::{Hash, signature};
 use crate::network::simulated::SimulatedNetworkCore;
 use crate::network::{SimulatedNetwork, localhost_ip_sockaddr};
@@ -32,34 +35,69 @@ pub struct Pong(pub [u8; 32]);
 /// A simple network message that can be either a ping or a pong.
 #[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub enum PingOrPong {
+    /// A ping with arbitrary content.
     Ping([u8; 32]),
+    /// A pong with arbitrary content.
     Pong([u8; 32]),
+}
+
+/// Cluster all test validators sign in.
+pub const TEST_AX_CLUSTER: AxClusterTag = AxClusterTag::new(&[0xa5; 32]);
+
+/// Number of slots, starting at genesis, that test validators hold Ax public keys for.
+///
+/// Key generation takes about 0.3 ms per slot and validator, so tests keep epochs short.
+pub const TEST_AX_SLOTS: u64 = 256;
+
+/// Creates the Ax signer of test validator `index`, with a seed that follows from the index.
+#[must_use]
+pub fn test_ax_signer(index: u64) -> AxSigner {
+    let mut seed = [0x5e; 32];
+    seed[..8].copy_from_slice(&index.to_le_bytes());
+    AxSigner::new(seed, TEST_AX_CLUSTER, ValidatorIndex::new(index))
 }
 
 /// Generates [`ValidatorInfo`] for the given number of validators.
 ///
-/// Returns the voting secret keys of all validators and the shared [`EpochInfo`].
-pub fn generate_validators(num_validators: u64) -> (Vec<SecretKey>, EpochInfo) {
+/// Returns each validator's Ax signer along with the epoch info. The epoch info has no Ax
+/// public keys, so signatures do not verify against it; see
+/// [`generate_validators_with_ax_keys`] for that.
+pub fn generate_validators(num_validators: u64) -> (Vec<AxSigner>, EpochInfo) {
     let mut rng = rand::rng();
-    let mut sks = Vec::new();
-    let mut voting_sks = Vec::new();
+    let mut signers = Vec::new();
     let mut validators = Vec::new();
     for i in 0..num_validators {
-        sks.push(signature::SecretKey::new(&mut rng));
-        voting_sks.push(SecretKey::new(&mut rng));
+        let sk = signature::SecretKey::new(&mut rng);
+        signers.push(test_ax_signer(i));
         validators.push(ValidatorInfo {
             id: ValidatorIndex::new(i),
             stake: Stake::new(1),
-            pubkey: sks[i as usize].to_pk(),
-            voting_pubkey: voting_sks[i as usize].to_pk(),
+            pubkey: sk.to_pk(),
+            relay_key: RelayPublicKey::unused(),
             all2all_address: localhost_ip_sockaddr(0),
             disseminator_address: localhost_ip_sockaddr(0),
             repair_requester_address: localhost_ip_sockaddr(0),
             repair_responder_address: localhost_ip_sockaddr(0),
         });
     }
-    let epoch_info = EpochInfo::new(validators);
-    (voting_sks, epoch_info)
+    (signers, EpochInfo::new(validators))
+}
+
+/// Adds the Ax roots and public keys of the given signers to `epoch_info`.
+///
+/// They cover the `num_slots` slots from genesis on, so every node built from the result
+/// can verify what the signers sign for those slots.
+#[must_use]
+pub fn with_ax_keys(epoch_info: EpochInfo, signers: &[AxSigner], num_slots: u64) -> EpochInfo {
+    epoch_info.with_generated_ax_keys(signers, num_slots)
+}
+
+/// Generates validators like [`generate_validators`], whose Ax public keys for the first
+/// [`TEST_AX_SLOTS`] slots are part of the epoch info.
+pub fn generate_validators_with_ax_keys(num_validators: u64) -> (Vec<AxSigner>, EpochInfo) {
+    let (signers, epoch_info) = generate_validators(num_validators);
+    let epoch_info = with_ax_keys(epoch_info, &signers, TEST_AX_SLOTS);
+    (signers, epoch_info)
 }
 
 /// Creates [`TrivialAll2All`] instances for the given validators.
@@ -93,14 +131,13 @@ pub async fn generate_all2all_instances(
 pub fn create_random_shredded_block(
     slot: Slot,
     num_slices: usize,
-    sk: &signature::SecretKey,
 ) -> (BlockHash, DoubleMerkleTree, Vec<Vec<ValidatedShred>>) {
     let mut shredder = RegularShredder::default();
     let mut shreds = Vec::with_capacity(num_slices);
     for slice in create_random_block(slot, num_slices) {
         shreds.push(
             shredder
-                .shred(&slice, sk)
+                .shred(&slice)
                 .expect("shredding a valid slice cannot fail")
                 .to_vec(),
         );
@@ -128,6 +165,11 @@ pub fn random_block_id(slot: Slot) -> BlockId {
 /// In most cases, you should use [`create_random_shredded_block`] instead.
 ///
 /// Returns all slices, as [`Slice`].
+///
+/// # Panics
+///
+/// Panics if `slot` is genesis, as a block's parent has to be in an earlier slot, or if
+/// `num_slices` is zero.
 pub fn create_random_block(slot: Slot, num_slices: usize) -> Vec<Slice> {
     let final_slice_index = SliceIndex::new_for_test(num_slices - 1);
     let parent_slot = Slot::genesis();

@@ -1,0 +1,44 @@
+name: Proofs
+
+# Checks the AnTT proofs in proofs/ with `just proofs`, which fetches Rattle at
+# the commit pinned in the Justfile and builds its AnTT checker, then the votor's
+# rules and their bridge to `Run` with `just votor-logic`. The Rattle votor itself
+# needs the Rattle compiler (`just rattle`), which CI does not build.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main"]
+    paths: ["proofs/**", "rattle/votor/logic/**", "rattle/votor/bridge/**", "Justfile", ".github/workflows/proofs.yml"]
+  pull_request:
+    paths: ["proofs/**", "rattle/votor/logic/**", "rattle/votor/bridge/**", "Justfile", ".github/workflows/proofs.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Building AnTT takes about 15 minutes without a cache; checking takes seconds.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: just
+      - name: Rattle revision
+        id: rattle
+        run: echo "rev=$(sed -n 's/^rattle_rev := "\(.*\)"$/\1/p' Justfile)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .antt
+          key: antt-${{ runner.os }}-${{ steps.rattle.outputs.rev }}
+      # AnTT's rust-toolchain.toml pins its own nightly, which rustup installs on first use.
+      - name: Check proofs
+        run: just proofs
+      - name: Check the votor's rules and the bridge
+        run: just votor-logic

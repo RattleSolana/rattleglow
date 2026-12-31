@@ -1,0 +1,192 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the contracts say of the crate's values, in the terms of `votor_logic`: a vote's twin
+-- among the rules' intents, what the votor keeps as `votor_logic.State` sees it, and which
+-- events the history must hold when a handler runs.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use entries, lookup
+from Rattle.votor.types use
+    Approve, Block, BlockId, BlockInfo, BlockstoreEvent, CertKind, CrashedLeader, Final, FirstShred,
+    Intent, InvalidBlock, Notar, NotarFallback, ParentReady, PoolEvent, SafeToNotar, SafeToSkip, Skip,
+    SkipFallback, SlotState, Standstill, Timeout, Timeout-Type, VotorCore, WeakCert
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌, ◌≡◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+use std.Option as so
+use votor_logic.History as rules
+use votor_logic.State as state
+
+pub from votor_logic.History use History
+
+-- ---- Votes
+
+-- The rules' name for a vote.
+abbrev pub twin : Intent → rules.Intent
+twin (Notar s b) = rules.notar s b
+twin (Skip s) = rules.skip s
+twin (Final s) = rules.final s
+twin (NotarFallback s b) = rules.notar_fallback s b
+twin (SkipFallback s) = rules.skip_fallback s
+twin (Approve s _) = rules.approve s
+
+-- The history allows casting `intent` next.
+abbrev pub may_cast : History → Intent → Bool
+may_cast h intent = rules.allowed h (twin intent)
+
+-- The history after casting `intent`, which the signer signed if `signed`.
+abbrev pub after_cast : History → Intent → Bool → History
+after_cast h intent signed = rules.cast (twin intent) signed ∷ h
+
+-- ---- The votor's state
+
+abbrev pub opt : {A : Type 0} → Option A → so.Option A
+opt None = so.none
+opt (Some x) = so.some x
+
+-- Whether block `pb` of slot `ps` is among a set's keys.
+abbrev pub listed : {V : Type 0} → ℕ → ℕ → List (BlockId × V) → Bool
+listed ps pb [] = false
+listed ps pb (k ∷ rest) = (eqb k.0.slot ps && eqb k.0.hash pb) || listed ps pb rest
+
+abbrev pub pending_of : Option BlockInfo → so.Option (ℕ × ℕ × ℕ)
+pending_of None = so.none
+pending_of (Some info) = so.some (info.hash, info.parent.slot, info.parent.hash)
+
+-- A slot's state.
+abbrev pub slot_view : SlotState → state.Slot
+slot_view st = record {
+  voted = st.voted;
+  voted_notar = opt st.voted_notar;
+  bad_window = st.bad_window;
+  block_notarized = opt st.block_notarized;
+  ready = λ ps pb. listed ps pb (entries st.parents_ready);
+  pending = pending_of st.pending_block;
+  retired = st.retired;
+}
+
+abbrev pub view_at : so.Option SlotState → so.Option state.Slot
+view_at so.none = so.none
+view_at (so.some st) = so.some (slot_view st)
+
+-- The votor's state.
+abbrev pub view : VotorCore → state.Core
+view c = record {
+  final_slot = c.highest_final_cert_slot;
+  slot = λ t. view_at (lookup (nat_cmp t) (entries c.slots));
+}
+
+-- The first slot that pruning keeps.
+abbrev pub first_unpruned : VotorCore → ℕ
+first_unpruned c = state.first_unpruned c.highest_final_cert_slot
+
+-- Slot `s`'s state, or a blank one.
+abbrev pub at : VotorCore → ℕ → state.Slot
+at c s = state.or_blank ((view c).slot s)
+
+-- ---- The invariant
+
+-- Which slot's fallback vote may lack its `bad_window` for now, if any.
+abbrev pub Excuse : Type 0
+Excuse = so.Option ℕ
+
+abbrev pub unexcused : Excuse
+unexcused = so.none
+
+abbrev pub excuse : ℕ → Excuse
+excuse s = so.some s
+
+-- The excuse that a pool event's fallback vote takes, while its slot's window isn't yet marked bad.
+abbrev pub pool_excuse : PoolEvent → Excuse
+pool_excuse (SafeToNotar block) = excuse block.slot
+pool_excuse (SafeToSkip s) = excuse s
+pool_excuse _ = unexcused
+
+-- What the history had, it still has: it only grows.
+abbrev pub Grows : History → History → Type 0
+Grows old new = (p : rules.Step → std.Bool.Bool) → rules.any p old ≡ std.Bool.true → rules.any p new ≡ std.Bool.true
+
+abbrev pub Inv : VotorCore → History → Excuse → Type 0
+Inv c h e = state.Inv (view c) h e
+
+-- ---- Events
+
+abbrev pub pool_slot : PoolEvent → ℕ
+pool_slot (ParentReady s _) = s
+pool_slot (SafeToNotar block) = block.slot
+pool_slot (SafeToSkip s) = s
+pool_slot (WeakCert s _) = s
+pool_slot (Approve s _) = s
+pool_slot (Standstill s) = s
+
+abbrev pub blockstore_slot : BlockstoreEvent → ℕ
+blockstore_slot (Block s _) = s
+blockstore_slot (FirstShred s) = s
+blockstore_slot (InvalidBlock s) = s
+
+abbrev pub timeout_slot : Timeout-Type → ℕ
+timeout_slot (Timeout s) = s
+timeout_slot (CrashedLeader s) = s
+
+-- What a weak cert needs of the history.
+abbrev pub CertArrived : History → ℕ → CertKind → Type 0
+CertArrived h s (CertKind.Notar b) =
+    rules.any (rules.received_is (rules.notar_cert_is s b)) h ≡ true
+CertArrived h s _ = Unit
+
+-- What a pool event needs of the history: each event that a vote's rule depends on was
+-- received.
+abbrev pub PoolArrived : History → PoolEvent → Type 0
+PoolArrived h (ParentReady s parent) =
+    rules.any (rules.received_is (rules.parent_ready_is s parent.slot parent.hash)) h ≡ true
+PoolArrived h (SafeToNotar block) =
+    rules.any (rules.received_is (rules.safe_to_notar_is block.slot block.hash)) h ≡ true
+PoolArrived h (SafeToSkip s) = rules.any (rules.received_is (rules.safe_to_skip_is s)) h ≡ true
+PoolArrived h (WeakCert s kind) = CertArrived h s kind
+PoolArrived h _ = Unit
+
+-- A block arrived from the blockstore.
+abbrev pub BlockArrived : History → ℕ → BlockInfo → Type 0
+BlockArrived h s info =
+    rules.any (rules.received_is (rules.block_is s info.hash info.parent.slot info.parent.hash)) h
+    ≡ true
+
+abbrev pub BlockstoreArrived : History → BlockstoreEvent → Type 0
+BlockstoreArrived h (Block s info) = BlockArrived h s info
+BlockstoreArrived h _ = Unit
+
+-- ---- Helpers' contracts
+
+-- What `state_mut` lends: slot `s`'s state, or a new one, with the other slots as they were.
+abbrev pub Lent : VotorCore → VotorCore → ℕ → RattleOwnership.References.MutValue SlotState → Type 0
+Lent old new s lent =
+    (new.highest_final_cert_slot ≡ old.highest_final_cert_slot)
+    × (slot_view lent.old ≡ at old s)
+    × ((t : ℕ)
+        → lookup (nat_cmp t) (entries new.slots)
+          ≡ std.Bool.cond (eqb t s) (so.some lent.new) (lookup (nat_cmp t) (entries old.slots)))
+
+-- A slot that the votor keeps, or that pruning hasn't passed.
+abbrev pub Kept : VotorCore → ℕ → Type 0
+Kept c s = ((view c).slot s ≡ so.none → first_unpruned c ≤ s)
+
+-- What `should_ignore_pool_event` lets through: events from the first unpruned slot on, and
+-- those of SafeToNotar, SafeToSkip and ParentReady only in a slot that isn't retired.
+abbrev pub Heeds : VotorCore → PoolEvent → Type 0
+Heeds c (ParentReady s _) = (first_unpruned c ≤ s) × ((at c s).retired ≡ false)
+Heeds c (SafeToNotar block) =
+    (first_unpruned c ≤ block.slot) × ((at c block.slot).retired ≡ false)
+Heeds c (SafeToSkip s) = (first_unpruned c ≤ s) × ((at c s).retired ≡ false)
+Heeds c (WeakCert s _) = first_unpruned c ≤ s
+Heeds c (Approve s _) = first_unpruned c ≤ s
+Heeds c _ = Unit
+
+-- Pruning keeps the slots from the first unpruned one on.
+abbrev pub Pruned : VotorCore → VotorCore → Type 0
+Pruned old new =
+    (new.highest_final_cert_slot ≡ old.highest_final_cert_slot)
+    × ((t : ℕ)
+        → lookup (nat_cmp t) (entries new.slots)
+          ≡ std.Bool.cond (native.Bool.ltb t (first_unpruned old)) so.none
+              (lookup (nat_cmp t) (entries old.slots)))

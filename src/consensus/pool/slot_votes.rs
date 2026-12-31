@@ -23,17 +23,21 @@ use crate::{Stake, ValidatorIndex};
 /// To uphold this, the fields are private and the `insert_*` methods
 /// are the only way to add a vote or to change a stake total.
 /// Passing the signer's actual stake is up to the caller.
+///
+/// PERF: Votes are kept in maps by signer rather than in vectors over all validators,
+/// so a slot costs memory in proportion to the votes received for it. A byzantine
+/// validator can open state for every slot the pool accepts with one cheap vote each.
 pub(super) struct SlotVotes {
-    /// Notarization votes for all validators (indexed by `ValidatorIndex`).
-    notar: Vec<Option<NotarVote>>,
-    /// Notar-fallback votes for all validators (indexed by `ValidatorIndex`).
-    notar_fallback: Vec<BTreeMap<BlockHash, NotarFallbackVote>>,
-    /// Skip votes for all validators (indexed by `ValidatorIndex`).
-    skip: Vec<Option<SkipVote>>,
-    /// Skip-fallback votes for all validators (indexed by `ValidatorIndex`).
-    skip_fallback: Vec<Option<SkipFallbackVote>>,
-    /// Finalization votes for all validators (indexed by `ValidatorIndex`).
-    finalize: Vec<Option<FinalVote>>,
+    /// Notarization votes, by signer.
+    notar: BTreeMap<ValidatorIndex, NotarVote>,
+    /// Notar-fallback votes, by signer and block hash.
+    notar_fallback: BTreeMap<ValidatorIndex, BTreeMap<BlockHash, NotarFallbackVote>>,
+    /// Skip votes, by signer.
+    skip: BTreeMap<ValidatorIndex, SkipVote>,
+    /// Skip-fallback votes, by signer.
+    skip_fallback: BTreeMap<ValidatorIndex, SkipFallbackVote>,
+    /// Finalization votes, by signer.
+    finalize: BTreeMap<ValidatorIndex, FinalVote>,
     /// Running stake totals over the votes above.
     stakes: SlotVotedStake,
 }
@@ -60,16 +64,14 @@ pub(super) struct SlotVotedStake {
 }
 
 impl SlotVotes {
-    /// Creates a new container for votes for the given number of validators.
-    ///
-    /// Initially, it contains no votes.
-    pub(super) fn new(num_validators: usize) -> Self {
+    /// Creates a new container for votes, which initially contains no votes.
+    pub(super) fn new() -> Self {
         Self {
-            notar: vec![None; num_validators],
-            notar_fallback: vec![BTreeMap::new(); num_validators],
-            skip: vec![None; num_validators],
-            skip_fallback: vec![None; num_validators],
-            finalize: vec![None; num_validators],
+            notar: BTreeMap::new(),
+            notar_fallback: BTreeMap::new(),
+            skip: BTreeMap::new(),
+            skip_fallback: BTreeMap::new(),
+            finalize: BTreeMap::new(),
             stakes: SlotVotedStake::default(),
         }
     }
@@ -100,7 +102,7 @@ impl SlotVotes {
             .stakes
             .notar_fallback
             .get_or_insert_with(vote.block_hash(), Stake::default) += stake;
-        let votes = &mut self.notar_fallback[vote.signer().as_usize()];
+        let votes = self.notar_fallback.entry(vote.signer()).or_default();
         let previous = votes.insert(vote.block_hash().clone(), vote);
         assert!(previous.is_none(), "vote should not be counted twice");
     }
@@ -143,7 +145,7 @@ impl SlotVotes {
 
     /// Returns the notarization vote of the given validator, if any.
     pub(super) fn notar_of(&self, validator: ValidatorIndex) -> Option<&NotarVote> {
-        self.notar[validator.as_usize()].as_ref()
+        self.notar.get(&validator)
     }
 
     /// Returns the notar-fallback votes of the given validator, by block hash.
@@ -151,33 +153,31 @@ impl SlotVotes {
         &self,
         validator: ValidatorIndex,
     ) -> &BTreeMap<BlockHash, NotarFallbackVote> {
-        &self.notar_fallback[validator.as_usize()]
+        static NONE: BTreeMap<BlockHash, NotarFallbackVote> = BTreeMap::new();
+        self.notar_fallback.get(&validator).unwrap_or(&NONE)
     }
 
     /// Returns the skip vote of the given validator, if any.
     pub(super) fn skip_of(&self, validator: ValidatorIndex) -> Option<&SkipVote> {
-        self.skip[validator.as_usize()].as_ref()
+        self.skip.get(&validator)
     }
 
     /// Returns the skip-fallback vote of the given validator, if any.
     pub(super) fn skip_fallback_of(&self, validator: ValidatorIndex) -> Option<&SkipFallbackVote> {
-        self.skip_fallback[validator.as_usize()].as_ref()
+        self.skip_fallback.get(&validator)
     }
 
     /// Returns the finalization vote of the given validator, if any.
     pub(super) fn final_of(&self, validator: ValidatorIndex) -> Option<&FinalVote> {
-        self.finalize[validator.as_usize()].as_ref()
+        self.finalize.get(&validator)
     }
 
     // NOTE: `Vec` not `impl Iterator` — cert constructors need a multi-pass slice.
     /// Returns all notarization votes for the given block hash.
     pub(super) fn notar_votes(&self, block_hash: &BlockHash) -> Vec<NotarVote> {
         self.notar
-            .iter()
-            .filter_map(|vote| {
-                vote.as_ref()
-                    .and_then(|vote| (vote.block_hash() == block_hash).then_some(vote))
-            })
+            .values()
+            .filter(|vote| vote.block_hash() == block_hash)
             .cloned()
             .collect()
     }
@@ -185,24 +185,24 @@ impl SlotVotes {
     /// Returns all notar-fallback votes for the given block hash.
     pub(super) fn notar_fallback_votes(&self, block_hash: &BlockHash) -> Vec<NotarFallbackVote> {
         self.notar_fallback
-            .iter()
-            .filter_map(|m| m.get(block_hash).cloned())
+            .values()
+            .filter_map(|votes| votes.get(block_hash).cloned())
             .collect()
     }
 
     /// Returns all skip votes for this slot.
     pub(super) fn skip_votes(&self) -> Vec<SkipVote> {
-        self.skip.iter().filter_map(Clone::clone).collect()
+        self.skip.values().cloned().collect()
     }
 
     /// Returns all skip-fallback votes for this slot.
     pub(super) fn skip_fallback_votes(&self) -> Vec<SkipFallbackVote> {
-        self.skip_fallback.iter().filter_map(Clone::clone).collect()
+        self.skip_fallback.values().cloned().collect()
     }
 
     /// Returns all finalization votes for this slot.
     pub(super) fn final_votes(&self) -> Vec<FinalVote> {
-        self.finalize.iter().filter_map(Clone::clone).collect()
+        self.finalize.values().cloned().collect()
     }
 }
 
@@ -211,8 +211,8 @@ impl SlotVotes {
 /// # Panics
 ///
 /// Panics if the signer already has an entry in `votes`.
-fn store<V: SignedVote>(votes: &mut [Option<V>], vote: V) {
-    let previous = votes[vote.signer().as_usize()].replace(vote);
+fn store<V: SignedVote>(votes: &mut BTreeMap<ValidatorIndex, V>, vote: V) {
+    let previous = votes.insert(vote.signer(), vote);
     assert!(previous.is_none(), "vote should not be counted twice");
 }
 
@@ -230,18 +230,22 @@ mod tests {
         let hash_a: BlockHash = Hash::random_for_test().into();
         let hash_b: BlockHash = Hash::random_for_test().into();
         let v = |i: usize| ValidatorIndex::new(i as u64);
-        let mut votes = SlotVotes::new(sks.len());
+        let mut votes = SlotVotes::new();
 
         // distinct stakes, so that every total identifies the votes it counts
-        let notar = |i: usize, hash: &BlockHash| NotarVote::new(slot, hash.clone(), &sks[i], v(i));
+        let notar =
+            |i: usize, hash: &BlockHash| NotarVote::new(slot, hash.clone(), &sks[i], v(i)).unwrap();
         votes.insert_notar(notar(0, &hash_a), Stake::new(1));
         votes.insert_notar(notar(1, &hash_a), Stake::new(2));
         votes.insert_notar(notar(2, &hash_b), Stake::new(4));
-        let nf_vote = NotarFallbackVote::new(slot, hash_a.clone(), &sks[3], v(3));
+        let nf_vote = NotarFallbackVote::new(slot, hash_a.clone(), &sks[3], v(3)).unwrap();
         votes.insert_notar_fallback(nf_vote, Stake::new(8));
-        votes.insert_skip(SkipVote::new(slot, &sks[4], v(4)), Stake::new(16));
-        votes.insert_skip_fallback(SkipFallbackVote::new(slot, &sks[5], v(5)), Stake::new(32));
-        votes.insert_final(FinalVote::new(slot, &sks[6], v(6)), Stake::new(64));
+        votes.insert_skip(SkipVote::new(slot, &sks[4], v(4)).unwrap(), Stake::new(16));
+        votes.insert_skip_fallback(
+            SkipFallbackVote::new(slot, &sks[5], v(5)).unwrap(),
+            Stake::new(32),
+        );
+        votes.insert_final(FinalVote::new(slot, &sks[6], v(6)).unwrap(), Stake::new(64));
 
         let stakes = votes.stakes();
         assert_eq!(stakes.notar.get(&hash_a), Some(&Stake::new(3)));
@@ -269,8 +273,8 @@ mod tests {
     #[should_panic(expected = "vote should not be counted twice")]
     fn inserting_vote_twice_panics() {
         let (sks, _) = generate_validators(2);
-        let mut votes = SlotVotes::new(sks.len());
-        let vote = SkipVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
+        let mut votes = SlotVotes::new();
+        let vote = SkipVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0)).unwrap();
         votes.insert_skip(vote.clone(), Stake::new(1));
         votes.insert_skip(vote, Stake::new(1));
     }
@@ -279,9 +283,10 @@ mod tests {
     #[should_panic(expected = "vote should not be counted twice")]
     fn inserting_notar_fallback_vote_twice_panics() {
         let (sks, _) = generate_validators(2);
-        let mut votes = SlotVotes::new(sks.len());
+        let mut votes = SlotVotes::new();
         let hash: BlockHash = Hash::random_for_test().into();
-        let vote = NotarFallbackVote::new(Slot::new(1), hash, &sks[0], ValidatorIndex::new(0));
+        let vote =
+            NotarFallbackVote::new(Slot::new(1), hash, &sks[0], ValidatorIndex::new(0)).unwrap();
         votes.insert_notar_fallback(vote.clone(), Stake::new(1));
         votes.insert_notar_fallback(vote, Stake::new(1));
     }

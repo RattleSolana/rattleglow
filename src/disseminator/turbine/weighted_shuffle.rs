@@ -5,6 +5,11 @@
 
 //! The `weighted_shuffle` module provides an iterator over shuffled weights.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "indices into a tree sized from the local validator set"
+)]
+
 use std::borrow::Borrow;
 use std::ops::{AddAssign, SubAssign};
 

@@ -8,6 +8,11 @@
 //!
 //! See also: <https://docs.anza.xyz/consensus/turbine-block-propagation>
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "positions in a tree sized from the local validator set"
+)]
+
 mod weighted_shuffle;
 
 use std::sync::Arc;
@@ -16,9 +21,10 @@ use quick_cache::sync::Cache;
 use rand::prelude::*;
 
 pub(crate) use self::weighted_shuffle::WeightedShuffle;
-use super::Disseminator;
-use crate::consensus::ValidatorEpochInfo;
-use crate::network::{Network, ShredNetwork};
+use super::{BlockCommitment, Disseminator, DisseminatorMessage, HopAuth};
+use crate::consensus::{NotarVote, ValidatorEpochInfo};
+use crate::crypto::relay::RelayKeys;
+use crate::network::{DisseminatorNetwork, Network};
 use crate::shredder::Shred;
 use crate::{Slot, ValidatorIndex, ValidatorInfo};
 
@@ -32,9 +38,13 @@ pub const DEFAULT_FANOUT: usize = 200;
 const MAX_CACHED_TREES: usize = 65536;
 
 /// Implementation of Solana's Turbine block dissemination protocol.
+///
+/// A shred is only accepted from its parent in the shred's tree, or, at the root, from the
+/// leader, and a block commitment only from the leader.
 pub struct Turbine<N: Network> {
     epoch_info: Arc<ValidatorEpochInfo>,
     network: N,
+    auth: HopAuth,
     fanout: usize,
     tree_cache: Cache<(Slot, usize), TurbineTree>,
 }
@@ -52,13 +62,16 @@ pub(crate) struct TurbineTree {
 
 impl<N> Turbine<N>
 where
-    N: ShredNetwork,
+    N: DisseminatorNetwork,
 {
     /// Creates a new Turbine instance, configured with the default fanout.
-    pub fn new(network: N, epoch_info: Arc<ValidatorEpochInfo>) -> Self {
+    ///
+    /// Each hop is authenticated with `relay_keys`.
+    pub fn new(network: N, epoch_info: Arc<ValidatorEpochInfo>, relay_keys: RelayKeys) -> Self {
         Self {
             epoch_info,
             network,
+            auth: HopAuth::new(relay_keys),
             fanout: DEFAULT_FANOUT,
             tree_cache: Cache::new(MAX_CACHED_TREES),
         }
@@ -85,13 +98,10 @@ where
     /// Returns an error if the send operation on the underlying network fails.
     pub async fn send_shred_to_root(&self, shred: &Shred) -> std::io::Result<()> {
         let tree = self.get_tree(shred.payload().header.slot, shred.payload().index_in_slot());
-        let root = tree.get_root();
-        let addr = self
-            .epoch_info
-            .epoch_info()
-            .validator(root)
-            .disseminator_address;
-        self.network.send(shred, addr).await
+        let root = self.epoch_info.epoch_info().validator(tree.get_root());
+        // PERF: One clone, about 1.3 KB, per call; serializing and sending cost more.
+        let msg = DisseminatorMessage::Shred(shred.clone());
+        self.auth.send_to(&self.network, &msg, [root]).await
     }
 
     /// Forwards the shred to all our children in the correct Turbine tree.
@@ -102,14 +112,14 @@ where
     /// Returns an error if the send operation on the underlying network fails.
     pub async fn forward_shred(&self, shred: &Shred) -> std::io::Result<()> {
         let tree = self.get_tree(shred.payload().header.slot, shred.payload().index_in_slot());
-        let addrs = tree.get_children().iter().copied().map(|child| {
-            self.epoch_info
-                .epoch_info()
-                .validator(child)
-                .disseminator_address
-        });
-        self.network.send_to_many(shred, addrs).await?;
-        Ok(())
+        let to: Vec<_> = tree
+            .get_children()
+            .iter()
+            .map(|child| self.epoch_info.epoch_info().validator(*child))
+            .collect();
+        // PERF: One clone, about 1.3 KB, per call; serializing and sending cost more.
+        let msg = DisseminatorMessage::Shred(shred.clone());
+        self.auth.send_to(&self.network, &msg, to).await
     }
 
     /// Returns the correct Turbine tree for the given slot and shred index.
@@ -132,7 +142,7 @@ where
 
 impl<N> Disseminator for Turbine<N>
 where
-    N: ShredNetwork,
+    N: DisseminatorNetwork,
 {
     async fn send(&self, shred: &Shred) -> std::io::Result<()> {
         self.send_shred_to_root(shred).await
@@ -142,8 +152,52 @@ where
         self.forward_shred(shred).await
     }
 
-    async fn receive(&self) -> std::io::Result<Shred> {
-        self.network.receive().await
+    /// Sends the commitment directly to every validator.
+    ///
+    /// NOTE: Turbine has no relays to send commitments through, unlike Rotor.
+    async fn send_commitment(&self, vote: &NotarVote) -> std::io::Result<()> {
+        let commitment = BlockCommitment {
+            vote: vote.clone(),
+            position: 0,
+        };
+        let msg = DisseminatorMessage::Commitment(commitment);
+        let validators = self.epoch_info.epoch_info().validators();
+        self.auth.send_to(&self.network, &msg, validators).await
+    }
+
+    async fn forward_commitment(&self, _commitment: &BlockCommitment) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn commitment_positions(&self) -> usize {
+        1
+    }
+
+    fn commitment_threshold(&self) -> usize {
+        1
+    }
+
+    async fn receive(&self) -> std::io::Result<DisseminatorMessage> {
+        loop {
+            let (sender, msg) = self.auth.receive(&self.network).await?;
+            let expected = match &msg {
+                DisseminatorMessage::Shred(shred) => {
+                    let header = &shred.payload().header;
+                    let tree = self.get_tree(header.slot, shred.payload().index_in_slot());
+                    tree.parent
+                        .unwrap_or_else(|| self.epoch_info.epoch_info().leader(header.slot).id)
+                }
+                DisseminatorMessage::Commitment(commitment) => {
+                    self.epoch_info
+                        .epoch_info()
+                        .leader(commitment.vote.slot())
+                        .id
+                }
+            };
+            if sender == expected {
+                return Ok(msg);
+            }
+        }
     }
 }
 
@@ -237,8 +291,9 @@ mod tests {
     use super::*;
     use crate::Stake;
     use crate::consensus::EpochInfo;
-    use crate::crypto::aggsig;
+    use crate::crypto::relay::RelayPublicKey;
     use crate::crypto::signature::SecretKey;
+    use crate::disseminator::DisseminatorPacket;
     use crate::network::simulated::SimulatedNetworkCore;
     use crate::network::{SimulatedNetwork, dontcare_sockaddr, localhost_ip_sockaddr};
     use crate::shredder::{MAX_DATA_PER_SLICE, RegularShredder, Shredder, TOTAL_SHREDS};
@@ -246,16 +301,14 @@ mod tests {
 
     fn create_validator_info(count: u64) -> (Vec<SecretKey>, Vec<ValidatorInfo>) {
         let mut sks = Vec::new();
-        let mut voting_sks = Vec::new();
         let mut validators = Vec::new();
         for i in 0..count {
             sks.push(SecretKey::new(&mut rand::rng()));
-            voting_sks.push(aggsig::SecretKey::new(&mut rand::rng()));
             validators.push(ValidatorInfo {
                 id: ValidatorIndex::new(i),
                 stake: Stake::new(1),
                 pubkey: sks[i as usize].to_pk(),
-                voting_pubkey: voting_sks[i as usize].to_pk(),
+                relay_key: RelayPublicKey::of(&sks[i as usize]),
                 all2all_address: dontcare_sockaddr(),
                 disseminator_address: dontcare_sockaddr(),
                 repair_requester_address: dontcare_sockaddr(),
@@ -266,8 +319,9 @@ mod tests {
     }
 
     async fn create_turbine_instances(
+        sks: &[SecretKey],
         validators: &mut [ValidatorInfo],
-    ) -> Vec<Turbine<SimulatedNetwork<Shred, Shred>>> {
+    ) -> Vec<Turbine<SimulatedNetwork<DisseminatorPacket, DisseminatorPacket>>> {
         let core = Arc::new(
             SimulatedNetworkCore::default()
                 .with_jitter(0.0)
@@ -277,12 +331,13 @@ mod tests {
             v.disseminator_address = localhost_ip_sockaddr(i.try_into().unwrap());
         }
         let mut disseminators = Vec::new();
-        for i in 0..validators.len() {
+        let relay_keys = RelayKeys::local_cluster(sks, validators);
+        for (i, keys) in relay_keys.into_iter().enumerate() {
             let v = ValidatorIndex::new(i as u64);
             let network = core.join_unlimited(v).await;
             let epoch_info = Arc::new(EpochInfo::new(validators.to_vec()));
             let epoch_info = Arc::new(ValidatorEpochInfo::new(v, epoch_info));
-            let turbine = Turbine::new(network, epoch_info);
+            let turbine = Turbine::new(network, epoch_info, keys);
             disseminators.push(turbine);
         }
         disseminators
@@ -346,9 +401,9 @@ mod tests {
     #[tokio::test]
     async fn dissemination() {
         let (sks, mut validators) = create_validator_info(10);
-        let mut disseminators = create_turbine_instances(&mut validators).await;
+        let mut disseminators = create_turbine_instances(&sks, &mut validators).await;
         let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
-        let shreds = RegularShredder::default().shred(&slice, &sks[0]).unwrap();
+        let shreds = RegularShredder::default().shred(&slice).unwrap();
 
         let shreds_received = Arc::new(Mutex::new(0_usize));
         let mut tasks = Vec::new();
@@ -360,7 +415,7 @@ mod tests {
             tasks.push(task::spawn(async move {
                 loop {
                     match diss_non_leader.receive().await {
-                        Ok(shred) => {
+                        Ok(DisseminatorMessage::Shred(shred)) => {
                             diss_non_leader.forward(&shred).await.unwrap();
                             *sr.lock().await += 1;
                         }
@@ -381,7 +436,7 @@ mod tests {
         let task_leader = task::spawn(async move {
             loop {
                 match leader.receive().await {
-                    Ok(shred) => {
+                    Ok(DisseminatorMessage::Shred(shred)) => {
                         leader.forward(&shred).await.unwrap();
                     }
                     _ => continue,

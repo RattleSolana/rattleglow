@@ -69,7 +69,7 @@ impl CsvData {
         let idx = self.column_index(name).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("column '{}' not found in CSV", name),
+                format!("column '{name}' not found in CSV"),
             )
         })?;
         self.rows

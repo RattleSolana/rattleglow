@@ -1,20 +1,28 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Runs an Alpenglow cluster over a simulated network and reports its performance.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "local tool working on its own inputs"
+)]
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alpenglow::all2all::TrivialAll2All;
 use alpenglow::consensus::{ConsensusMessage, EpochInfo, ValidatorEpochInfo};
-use alpenglow::crypto::aggsig;
+use alpenglow::crypto::relay::{RelayKeys, RelayPublicKey};
 use alpenglow::crypto::signature::SecretKey;
-use alpenglow::disseminator::Rotor;
 use alpenglow::disseminator::rotor::{IidQuorumSampler, StakeWeightedSampler};
+use alpenglow::disseminator::{DisseminatorPacket, Rotor};
 use alpenglow::network::simulated::SimulatedNetworkCore;
 use alpenglow::network::{SimulatedNetwork, UdpNetwork, localhost_ip_sockaddr};
-use alpenglow::shredder::Shred;
 use alpenglow::types::Slot;
-use alpenglow::{Alpenglow, Stake, Transaction, ValidatorIndex, ValidatorInfo, logging};
+use alpenglow::{
+    Alpenglow, Stake, Transaction, ValidatorIndex, ValidatorInfo, logging, with_local_ax_signers,
+};
 use anyhow::Result;
 use clap::Parser;
 use log::info;
@@ -41,7 +49,10 @@ async fn main() -> Result<()> {
 
 type TestNode = Alpenglow<
     TrivialAll2All<SimulatedNetwork<ConsensusMessage, ConsensusMessage>>,
-    Rotor<SimulatedNetwork<Shred, Shred>, IidQuorumSampler<StakeWeightedSampler>>,
+    Rotor<
+        SimulatedNetwork<DisseminatorPacket, DisseminatorPacket>,
+        IidQuorumSampler<StakeWeightedSampler>,
+    >,
     UdpNetwork<Transaction, Transaction>,
 >;
 
@@ -110,11 +121,9 @@ async fn create_test_nodes(count: u64) -> Vec<TestNode> {
     // prepare validator info for all nodes
     let mut rng = rand::rng();
     let mut sks = Vec::new();
-    let mut voting_sks = Vec::new();
     let mut validators = Vec::new();
     for id in 0..count {
         sks.push(SecretKey::new(&mut rng));
-        voting_sks.push(aggsig::SecretKey::new(&mut rng));
         let all2all_address =
             localhost_ip_sockaddr((id).try_into().expect("node count fits in u16 port range"));
         let disseminator_address = localhost_ip_sockaddr(
@@ -129,7 +138,7 @@ async fn create_test_nodes(count: u64) -> Vec<TestNode> {
             id: ValidatorIndex::new(id),
             stake: Stake::new(1),
             pubkey: sks[id as usize].to_pk(),
-            voting_pubkey: voting_sks[id as usize].to_pk(),
+            relay_key: RelayPublicKey::of(&sks[id as usize]),
             all2all_address,
             disseminator_address,
             repair_requester_address,
@@ -138,19 +147,21 @@ async fn create_test_nodes(count: u64) -> Vec<TestNode> {
     }
 
     // turn validator info into actual nodes
-    let shared_epoch = Arc::new(EpochInfo::new(validators.clone()));
+    let (signers, epoch) = with_local_ax_signers(EpochInfo::new(validators.clone()));
+    let shared_epoch = Arc::new(epoch);
+    let relay_keys = RelayKeys::local_cluster(&sks, &validators);
     validators
         .iter()
         .zip(networks)
-        .map(|(v, networks)| {
+        .zip(relay_keys)
+        .map(|((v, networks), relay_keys)| {
             let (all2all, disseminator, repair_requester, repair_responder, txs_receiver) =
                 networks;
             let epoch_info = Arc::new(ValidatorEpochInfo::new(v.id, shared_epoch.clone()));
             let all2all = TrivialAll2All::new(validators.clone(), all2all);
-            let disseminator = Rotor::new(disseminator, epoch_info.clone());
+            let disseminator = Rotor::new(disseminator, epoch_info.clone(), relay_keys);
             Alpenglow::new(
-                sks[v.id.as_usize()].clone(),
-                voting_sks[v.id.as_usize()].clone(),
+                Arc::clone(&signers[v.id.as_usize()]),
                 all2all,
                 disseminator,
                 repair_requester,

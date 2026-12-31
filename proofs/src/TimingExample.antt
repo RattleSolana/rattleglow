@@ -1,0 +1,168 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A window of `Timing` and `Window` with a byzantine validator. Alice (stake 3) and Bob (stake 4)
+-- are correct, Mallory (stake 1) is byzantine and signs everything; Alice leads window 1 (slots
+-- 4 to 7), whose block of slot `i` is block `i`, built on the genesis block 0. Δ is 2 and
+-- ∆timeout is the paper's 4∆ (Definition 65). GST is at time 5; approvals are sent at 8, and
+-- each node's pool holds them, and the strong certs, from the time it sets the window's
+-- timeouts: 9 for Alice, 10 for Bob. Each node receives the block of slot `i` at its own time,
+-- `set + i - 3`, and votes for it then; Mallory votes to skip every slot.
+--
+-- No instance of `Window` can have a correct node's skip vote in the window: that is what
+-- `correct_leader_finalizes` proves, by ruling out each `skip_cause`. So the example exercises
+-- those causes' premises instead: different set times, so a node's Timeout(i) and the blocks it
+-- receives are spread in time, and Mallory's skip votes, byzantine stake against the leader's
+-- blocks in every slot.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff
+from quantumglow.Certs use Assumption1
+from quantumglow.Liveness use notarized_same, notarizes_not_skips
+from quantumglow.Safety use Node, Vote, notarizes, skips
+from quantumglow.Stake use In, byzantine, here, stake_of, there, total
+from quantumglow.Timing use AfterGst, Ready, Timing, Window, correct_leader_finalizes
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub alice : Node
+alice = record { stake = 3; correct = true; signed = λ s. false }
+
+pub bob : Node
+bob = record { stake = 4; correct = true; signed = λ s. false }
+
+pub mallory : Node
+mallory = record { stake = 1; correct = false; signed = λ s. true }
+
+abbrev pub trio : List Node
+trio = [ alice, bob, mallory ]
+
+-- When a node sets the window's timeouts: 10 for Bob, 9 for the others.
+unfoldable pub set_at : Node → ℕ
+set_at w = cond (eqb 4 w.stake) 10 9
+
+pub set_range : (b : Bool) → (9 ≤ cond b 10 9) × (cond b 10 9 ≤ 10)
+set_range true = (omega, omega)
+set_range false = (omega, omega)
+
+pub set_ge : (w : Node) → 9 ≤ set_at w
+unfolding set_at
+set_ge w = (set_range (eqb 4 w.stake)).0
+
+pub set_le : (w : Node) → set_at w ≤ 10
+unfolding set_at
+set_le w = (set_range (eqb 4 w.stake)).1
+
+-- `leb` and `≤`.
+pub leb_of : (m n : ℕ) → m ≤ n → leb m n ≡ true
+leb_of m n h = (leb-eq-true_iff m n).1 h
+
+pub of_leb : (m n : ℕ) → leb m n ≡ true → m ≤ n
+of_leb m n e = (leb-eq-true_iff m n).0 e
+
+-- A test the same on every validator passes some stake only if it passes.
+pub all_or_none :
+    (x : Bool) (θ : ℕ) → 0 < θ → θ * total trio ≤ 100 * stake_of (λ u. x) trio → x ≡ true
+unfolding total stake_of alice bob mallory
+all_or_none true θ p h = refl
+all_or_none false θ p h = absurd (omega (p, h))
+
+pub all_pass : (x : Bool) → x ≡ true → 60 * total trio ≤ 100 * stake_of (λ u. x) trio
+unfolding total stake_of alice bob mallory
+all_pass true e = omega
+all_pass false e = absurd (false≢true e)
+
+unfoldable pub timing : Timing trio
+unfolding set_at
+timing = record {
+  slot = λ b. b;
+  genesis = 0;
+  genesis_slot = refl;
+  gst = 5;
+  Δ = 2;
+  approved = λ u c t. leb 8 t;
+  holds = λ w u c t. leb (set_at w) t;
+  strong = λ w c t. leb (set_at w) t;
+  delivered = λ u w c t mu cu mw cw g a. leb_of (set_at w) (t + 2) (omega (of_leb 8 t a, set_le w));
+  authentic = λ u w c t mu cu h. leb_of 8 t (omega (of_leb (set_at w) t h, set_ge w));
+  approves_on = λ w c t mw cw h.
+      leb_of 8 t
+        (omega (of_leb (set_at w) t (all_or_none (leb (set_at w) t) 20 omega h), set_ge w));
+  strong_on = λ w c t mw cw h. all_or_none (leb (set_at w) t) 60 omega h;
+  strong_needs = λ w c t mw cw s. all_pass (leb (set_at w) t) s;
+}
+
+-- A node's first-round vote in slot `i`: Mallory skips, the others vote for block `i`.
+unfoldable pub vote_of : Node → ℕ → Vote
+vote_of w i = cond (eqb 1 w.stake) skips (notarizes i)
+
+-- Correct nodes vote for the leader's block.
+pub honest_votes : (w : Node) (i : ℕ) → In w trio → w.correct ≡ true → vote_of w i ≡ notarizes i
+unfolding vote_of alice bob mallory
+honest_votes w i here c = refl
+honest_votes w i (there here) c = refl
+honest_votes w i (there (there here)) c = absurd (false≢true c)
+honest_votes w i (there (there (there j))) c = elim j [ ]
+
+-- ParentReady on the genesis block, from a node's set time.
+pub ready_at : (w : Node) → Ready trio timing w 1 0 (set_at w)
+unfolding timing
+ready_at w = (inr refl, omega, λ i lo hi. leb_of (set_at w) (set_at w) omega)
+
+-- And not before.
+pub ready_after : (w : Node) (b t : ℕ) → Ready trio timing w 1 b t → set_at w ≤ t
+unfolding timing
+ready_after w b t r = elim r.0 [
+  | inl s ↦ of_leb (set_at w) t s
+  | inr e ↦ of_leb (set_at w) t (r.2 1 (omega e) omega)
+]
+
+unfoldable pub window : Window trio timing 1
+unfolding timing set_at alice
+window = record {
+  leader = alice;
+  leader_in = here;
+  leader_correct = refl;
+  block = λ i. i;
+  parent = 0;
+  Δblock = 1;
+  Δtimeout = 8;
+  margin = omega;
+  Δblock_pos = omega;
+  set = set_at;
+  set_ready = λ w m c. (0, ready_at w);
+  set_first = λ w b t m c r. ready_after w b t r;
+  leader_parent = ready_at alice;
+  received = λ w i. set_at w + i - 3;
+  rotor = λ w i m c ins. omega (ins, set_le w);
+  first = vote_of;
+  step = λ w i. i;
+  at = λ w n. set_at w + n - 3;
+  at_mono = λ w n n' m c le. omega;
+  valid = λ w i x m c ins e. sym (notarized_same i x (sym (honest_votes w i m c) ∙ e));
+  chain = λ w i m c ins lt e. honest_votes w (i - 1) m c;
+  notar_by = λ w i T m c ins r cond. (inl (honest_votes w i m c), r);
+  skip_cause = λ w i m c ins e. absurd (notarizes_not_skips i (sym (honest_votes w i m c) ∙ e));
+  fast_final = λ w i. true;
+  fast_on = λ w i m c h. refl;
+}
+
+-- Mallory holds less than 20% of stake.
+pub trio_assumption : Assumption1 trio
+unfolding byzantine total stake_of alice bob mallory
+trio_assumption = omega
+
+-- No correct node set the window's timeouts before GST.
+pub trio_after_gst : AfterGst trio timing 1 window
+unfolding timing window
+trio_after_gst = λ w m c. omega (set_ge w)
+
+-- So `correct_leader_finalizes` applies: Bob votes for the block of slot 6 and fast-finalizes
+-- it, despite Mallory's skip votes.
+pub bob_finalizes :
+    (window.first bob 6 ≡ notarizes (window.block 6)) × (window.fast_final bob 6 ≡ true)
+unfolding window bob
+bob_finalizes =
+    correct_leader_finalizes trio timing 1 window trio_assumption trio_after_gst 6 (omega, omega)
+      bob (there here) refl

@@ -1,0 +1,33 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A new votor meets the invariant with an empty history.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Start ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.std.specs.Collections.BTree use altered, entries
+from Rattle.votor.crate.needs use impl-VotorCore-new-returns-goal
+from Rattle.votor.crate.proofs.Maps use only_zero, some_inj, view_at_cond
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Bool use eqb
+from Rattle.votor.specs use unexcused
+from votor_logic.State use start_at, valid_empty
+
+pub impl-VotorCore-new-returns {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-new-returns-goal {𝓁}
+impl-VotorCore-new-returns known =
+    let alt = known.insert-2.ensures.value.1 in
+    let at = only_zero _ _ _ known.new-slots.ensures.value alt.1 in
+    record {
+      valid_history = valid_empty;
+      slots = λ t.
+        rw (at t, view_at_cond (eqb t 0) _)
+          (start_at unexcused t _ refl refl
+            (ap (λ v. v.pending) known.new-genesis_state.ensures.value)
+            λ b is. sym (some_inj 0 b is));
+    }

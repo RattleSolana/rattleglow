@@ -1,0 +1,157 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemma 24 for one votor: a valid history has no slot with both a signed finalization vote
+-- and a signed fallback vote. This is the shape of `final_no_fallback` and
+-- `final_no_skip_fallback` in `Run`, where a fallback vote is either kind.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from votor_logic.FirstRound use
+    allowed_head, and_true, first_vote, not_true, notar_first, notarizes, or_true_left, prefer,
+    valid_rest
+from votor_logic.History use
+    History, Step, allowed, any, approve, cast, fallback_is, final, final_is, notar, notar_cert_is,
+    notar_fallback, notar_is, notar_notarized_is, received, received_is, signed_is, skip,
+    skip_fallback, valid
+
+-- A signed finalization in `s`, which the history allowed: then no earlier fallback vote.
+final_case : (h : History) (s s' : ℕ) (c : Bool)
+    → eqb s s' ≡ c
+    → valid (cast (final s') true ∷ h) ≡ true
+    → (any (signed_is (final_is s)) h && any (signed_is (fallback_is s)) h) ≡ false
+    → ((c || any (signed_is (final_is s)) h) && any (signed_is (fallback_is s)) h) ≡ false
+unfolding allowed
+final_case h s s' true q v ih =
+    rw ((eqb-eq-true_iff s s').0 q) (not_true _ (and_true _ _ (allowed_head (final s') h v)).1)
+final_case h s s' false q v ih = ih
+
+-- A signed fallback vote in `s`, which the history allowed: then no earlier finalization.
+fallback_case : (h : History) (s s' : ℕ) (c : Bool)
+    → eqb s s' ≡ c
+    → (any (signed_is (final_is s')) h ≡ false)
+    → (any (signed_is (final_is s)) h && any (signed_is (fallback_is s)) h) ≡ false
+    → (any (signed_is (final_is s)) h && (c || any (signed_is (fallback_is s)) h)) ≡ false
+fallback_case h s s' true q none ih = rw ((eqb-eq-true_iff s s').0 q, none) refl
+fallback_case h s s' false q none ih = ih
+
+-- One step keeps a valid history from holding both votes in `s`.
+final_step : (x : Step) (h : History) (s : ℕ)
+    → valid (x ∷ h) ≡ true
+    → (any (signed_is (final_is s)) h && any (signed_is (fallback_is s)) h) ≡ false
+    → ((signed_is (final_is s) x || any (signed_is (final_is s)) h)
+        && (signed_is (fallback_is s) x || any (signed_is (fallback_is s)) h))
+      ≡ false
+unfolding signed_is final_is fallback_is allowed
+final_step (received ev) h s v ih = ih
+final_step (cast i false) h s v ih = ih
+final_step (cast (final s') true) h s v ih = final_case h s s' (eqb s s') refl v ih
+final_step (cast (notar_fallback s' b) true) h s v ih =
+    fallback_case h s s' (eqb s s') refl
+      (not_true _ (and_true _ _ (allowed_head (notar_fallback s' b) h v)).1) ih
+final_step (cast (skip_fallback s') true) h s v ih =
+    fallback_case h s s' (eqb s s') refl
+      (not_true _ (and_true _ _ (allowed_head (skip_fallback s') h v)).1) ih
+final_step (cast (notar s' b) true) h s v ih = ih
+final_step (cast (skip s') true) h s v ih = ih
+final_step (cast (approve s') true) h s v ih = ih
+
+-- Lemma 24, `final_no_fallback` and `final_no_skip_fallback`: a valid history has no slot
+-- with both a signed finalization vote and a signed fallback vote.
+pub final_no_fallback : (h : History) (s : ℕ)
+    → valid h ≡ true
+    → (any (signed_is (final_is s)) h && any (signed_is (fallback_is s)) h) ≡ false
+unfolding any
+final_no_fallback [] s v = refl
+final_no_fallback (x ∷ h) s v = final_step x h s v (final_no_fallback h s (valid_rest x h v))
+
+-- The right side of `||` makes it true.
+pub or_true_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_true_right true b e = refl
+or_true_right false b e = e
+
+-- A step that is a signed notarization in `s` of a block whose cert `g` holds names it.
+head_witness : (g : History) (x : Step) (s : ℕ)
+    → signed_is (notar_notarized_is g s) x ≡ true
+    → (b : ℕ) × (signed_is (notar_is s b) x ≡ true)
+      × (any (received_is (notar_cert_is s b)) g ≡ true)
+unfolding signed_is notar_notarized_is notar_is
+head_witness g (received ev) s e = absurd (false≢true e)
+head_witness g (cast i false) s e = absurd (false≢true e)
+head_witness g (cast (notar s' b') true) s e =
+    let q = and_true _ _ e in (b', rw (q.0, (eqb-eq-true_iff b' b').1 refl) refl, q.1)
+head_witness g (cast (skip s') true) s e = absurd (false≢true e)
+head_witness g (cast (final s') true) s e = absurd (false≢true e)
+head_witness g (cast (notar_fallback s' b') true) s e = absurd (false≢true e)
+head_witness g (cast (skip_fallback s') true) s e = absurd (false≢true e)
+head_witness g (cast (approve s') true) s e = absurd (false≢true e)
+
+-- The step of `notarized_witness`, split on whether the rest of the history has the vote.
+witness_split : (g : History) (x : Step) (h : History) (s : ℕ) (c : Bool)
+    → any (signed_is (notar_notarized_is g s)) h ≡ c
+    → (any (signed_is (notar_notarized_is g s)) h ≡ true
+        → (b : ℕ) × (any (signed_is (notar_is s b)) h ≡ true)
+          × (any (received_is (notar_cert_is s b)) g ≡ true))
+    → (signed_is (notar_notarized_is g s) x || any (signed_is (notar_notarized_is g s)) h) ≡ true
+    → (b : ℕ) × ((signed_is (notar_is s b) x || any (signed_is (notar_is s b)) h) ≡ true)
+      × (any (received_is (notar_cert_is s b)) g ≡ true)
+witness_split g x h s true q ih e = let w = ih q in (w.0, or_true_right _ _ w.1, w.2)
+witness_split g x h s false q ih e =
+    let w = head_witness g x s (or_true_left _ _ e q) in (w.0, rw w.1 refl, w.2)
+
+-- A history with a signed notarization in `s` of a block whose cert `g` holds names it.
+pub notarized_witness : (g h : History) (s : ℕ)
+    → any (signed_is (notar_notarized_is g s)) h ≡ true
+    → (b : ℕ) × (any (signed_is (notar_is s b)) h ≡ true)
+      × (any (received_is (notar_cert_is s b)) g ≡ true)
+unfolding any
+notarized_witness g [] s e = absurd (false≢true e)
+notarized_witness g (x ∷ h) s e = witness_split g x h s _ refl (notarized_witness g h s) e
+
+-- A valid history whose newest step is a signed finalization in `s` voted to notarize a
+-- block of `s` whose cert it holds.
+final_head : (x : Step) (h : History) (s : ℕ)
+    → signed_is (final_is s) x ≡ true
+    → valid (x ∷ h) ≡ true
+    → (b : ℕ) × (first_vote (x ∷ h) s ≡ notarizes b)
+      × (any (received_is (notar_cert_is s b)) (x ∷ h) ≡ true)
+unfolding signed_is final_is allowed first_vote prefer any
+final_head (received ev) h s e v = absurd (false≢true e)
+final_head (cast i false) h s e v = absurd (false≢true e)
+final_head (cast (final s') true) h s e v =
+    let a : any (signed_is (notar_notarized_is h s)) h ≡ true =
+      rw ((eqb-eq-true_iff s s').0 e) (and_true _ _ (allowed_head (final s') h v)).0 in
+    let w = notarized_witness h h s a in
+    (w.0, rw (notar_first h s w.0 (valid_rest _ h v) w.1) refl, or_true_right _ _ w.2)
+final_head (cast (notar s' b) true) h s e v = absurd (false≢true e)
+final_head (cast (skip s') true) h s e v = absurd (false≢true e)
+final_head (cast (notar_fallback s' b) true) h s e v = absurd (false≢true e)
+final_head (cast (skip_fallback s') true) h s e v = absurd (false≢true e)
+final_head (cast (approve s') true) h s e v = absurd (false≢true e)
+
+-- The step of `final_notarized`, split on whether the rest of the history has the vote.
+final_split : (x : Step) (h : History) (s : ℕ) (c : Bool)
+    → any (signed_is (final_is s)) h ≡ c
+    → (any (signed_is (final_is s)) h ≡ true
+        → (b : ℕ) × (first_vote h s ≡ notarizes b)
+          × (any (received_is (notar_cert_is s b)) h ≡ true))
+    → valid (x ∷ h) ≡ true
+    → (signed_is (final_is s) x || any (signed_is (final_is s)) h) ≡ true
+    → (b : ℕ) × (first_vote (x ∷ h) s ≡ notarizes b)
+      × (any (received_is (notar_cert_is s b)) (x ∷ h) ≡ true)
+unfolding first_vote prefer any
+final_split x h s true q ih v e = let w = ih q in (w.0, rw w.1 refl, or_true_right _ _ w.2)
+final_split x h s false q ih v e = final_head x h s (or_true_left _ _ e q) v
+
+-- Algorithm 2, line 19, `final_notarized`: a valid history with a signed finalization in
+-- `s` has as its first-round vote of `s` a notarization of a block whose cert it holds.
+pub final_notarized : (h : History) (s : ℕ)
+    → valid h ≡ true
+    → any (signed_is (final_is s)) h ≡ true
+    → (b : ℕ) × (first_vote h s ≡ notarizes b) × (any (received_is (notar_cert_is s b)) h ≡ true)
+unfolding any
+final_notarized [] s v e = absurd (false≢true e)
+final_notarized (x ∷ h) s v e =
+    final_split x h s _ refl (final_notarized h s (valid_rest x h v)) v e

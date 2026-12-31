@@ -1,0 +1,15 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The default tactic tries each goal that no file here answers.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub mod Maps
+pub mod Slots
+pub mod Start
+pub mod Final
+pub mod Options
+pub mod Steps
+pub mod Ready
+pub mod Notar
+pub mod Skip
+pub mod Pool

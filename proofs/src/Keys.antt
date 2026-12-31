@@ -1,0 +1,818 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The one-time keys of one slot, and `AxSigner::sign` in `src/crypto/ax.rs`, which picks the key
+-- for a message. Hashes are numbers here; the 0-bit messages sign hash 0, as the code signs the
+-- default hash for them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length
+from quantumglow.Lists use Distinct, Elem, Sub, distinct-snoc, pigeonhole, sub-snoc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective, some-ne-none
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The messages of a slot that a validator signs (`AxMessage`).
+pub data Kind : Type 0 where
+  notar_vote : Kind
+  notar_fallback_vote : Kind
+  notar_approval : Kind
+  notar_fallback_approval : Kind
+  skip_vote : Kind
+  skip_fallback_vote : Kind
+  skip_approval : Kind
+  final_vote : Kind
+  final_approval : Kind
+
+-- The first key of a kind (`AxMessage::key_indices`).
+abbrev pub start : Kind → ℕ
+start notar_vote = 0
+start notar_fallback_vote = 1
+start notar_approval = 4
+start notar_fallback_approval = 5
+start skip_vote = 9
+start skip_fallback_vote = 10
+start skip_approval = 11
+start final_vote = 12
+start final_approval = 13
+
+-- How many keys a kind has: how many different messages of the kind a correct validator signs
+-- in one slot (Table 14 of the white paper, and D2).
+abbrev pub capacity : Kind → ℕ
+capacity notar_vote = 1
+capacity notar_fallback_vote = 3
+capacity notar_approval = 1
+capacity notar_fallback_approval = 4
+capacity skip_vote = 1
+capacity skip_fallback_vote = 1
+capacity skip_approval = 1
+capacity final_vote = 1
+capacity final_approval = 1
+
+-- `KEYS_PER_SLOT`.
+abbrev pub keys_per_slot : ℕ
+keys_per_slot = 14
+
+-- Key `i` belongs to kind `k`.
+abbrev pub InRange : Kind → ℕ → Type 0
+InRange k i = (start k ≤ i) × (i < start k + capacity k)
+
+-- The hash each key of the slot has signed, if it has signed one (`UsedKeys::used`).
+abbrev pub Used : Type 0
+Used = ℕ → Option ℕ
+
+-- `used` after key `i` signed `h`.
+abbrev pub record_key : Used → ℕ → ℕ → Used
+record_key u i h j = cond (eqb j i) (some h) (u j)
+
+abbrev pub is_some : Option ℕ → Bool
+is_some none = false
+is_some (some x) = true
+
+-- One step of `find`: key `s`, which has signed `o`, or else the rest of the range.
+abbrev pub find_step : ℕ → ℕ → Option ℕ → Option ℕ → Option ℕ
+find_step h s none rest = some s
+find_step h s (some x) rest = cond (eqb x h) (some s) rest
+
+-- The first of the `c` keys from `s` that is unused or has signed `h`. A key that signed `h`
+-- signs it again: this rests on signing being deterministic, as `crypto::wots::sign` derives its
+-- randomness from the key and the message, so the second signature reveals the same chain
+-- values. With randomized signing it would reveal more, as `Wots.two_signatures_forge` shows.
+-- That signing is deterministic is an assumption of this model, not proved.
+unfoldable pub find : Used → ℕ → ℕ → ℕ → Option ℕ
+find u h s zero = none
+find u h s (suc c) = find_step h s (u s) (find u h (suc s) c)
+
+-- A notarization vote and a skip vote of one slot exclude each other.
+abbrev pub excluded : Kind → Option Kind
+excluded notar_vote = some skip_vote
+excluded notar_fallback_vote = none
+excluded notar_approval = none
+excluded notar_fallback_approval = none
+excluded skip_vote = some notar_vote
+excluded skip_fallback_vote = none
+excluded skip_approval = none
+excluded final_vote = none
+excluded final_approval = none
+
+abbrev pub blocked_by : Used → Option Kind → Bool
+blocked_by u none = false
+blocked_by u (some e) = is_some (u (start e))
+
+abbrev pub finish : Used → ℕ → Option ℕ → Option (ℕ × Used)
+finish u h none = none
+finish u h (some i) = some (i, record_key u i h)
+
+-- `AxSigner::sign` for one slot: the key that signs a message of kind `k` on hash `h`, and the
+-- used keys after it, or nothing if the signer refuses.
+unfoldable pub sign : Used → Kind → ℕ → Option (ℕ × Used)
+sign u k h = cond (blocked_by u (excluded k)) none (finish u h (find u h (start k) (capacity k)))
+
+-- All keys of all kinds are among the slot's 14.
+pub within_slot : (k : Kind) (i : ℕ) → InRange k i → i < keys_per_slot
+within_slot notar_vote i r = omega r.1
+within_slot notar_fallback_vote i r = omega r.1
+within_slot notar_approval i r = omega r.1
+within_slot notar_fallback_approval i r = omega r.1
+within_slot skip_vote i r = omega r.1
+within_slot skip_fallback_vote i r = omega r.1
+within_slot skip_approval i r = omega r.1
+within_slot final_vote i r = omega r.1
+within_slot final_approval i r = omega r.1
+
+-- No key belongs to two kinds.
+pub disjoint : (k k' : Kind) (i : ℕ) → InRange k i → InRange k' i → k ≡ k'
+disjoint notar_vote notar_vote i x y = refl
+disjoint notar_vote notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_vote final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote notar_fallback_vote i x y = refl
+disjoint notar_fallback_vote notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_vote final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval notar_approval i x y = refl
+disjoint notar_approval notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_approval final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval notar_fallback_approval i x y = refl
+disjoint notar_fallback_approval skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint notar_fallback_approval final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote skip_vote i x y = refl
+disjoint skip_vote skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_vote final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote skip_fallback_vote i x y = refl
+disjoint skip_fallback_vote skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_fallback_vote final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval skip_approval i x y = refl
+disjoint skip_approval final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint skip_approval final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_vote final_vote i x y = refl
+disjoint final_vote final_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval notar_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval notar_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval notar_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval notar_fallback_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval skip_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval skip_fallback_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval skip_approval i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval final_vote i x y = absurd (omega (x.0, x.1, y.0, y.1))
+disjoint final_approval final_approval i x y = refl
+
+-- `record_key u i h` holds `h` at `i`, and agrees with `u` elsewhere.
+pub record_key_at : (u : Used) (i h : ℕ) → record_key u i h i ≡ some h
+record_key_at u i h = go (eqb i i) refl
+  where
+    go : (b : Bool) → eqb i i ≡ b → cond b (some h) (u i) ≡ some h
+    go true e = refl
+    go false e = absurd ((eqb-eq-false_iff i i).0 e refl)
+
+pub record_key_other : (u : Used) (i h j : ℕ) → (j ≡ i → ⊥) → record_key u i h j ≡ u j
+record_key_other u i h j ne = go (eqb j i) refl
+  where
+    go : (b : Bool) → eqb j i ≡ b → cond b (some h) (u j) ≡ u j
+    go true e = absurd (ne ((eqb-eq-true_iff j i).0 e))
+    go false e = refl
+
+-- What one step of `find` returns.
+find_step_some : (h s : ℕ) (o rest : Option ℕ) (i : ℕ)
+    → find_step h s o rest ≡ some i
+    → ((s ≡ i) × ((o ≡ none) ⊎ (o ≡ some h))) ⊎ (rest ≡ some i)
+find_step_some h s none rest i e = inl (some-injective s i e, inl refl)
+find_step_some h s (some x) rest i e = go (eqb x h) refl e
+  where
+    go : (b : Bool)
+        → eqb x h ≡ b
+        → cond b (some s) rest ≡ some i
+        → ((s ≡ i) × ((some x ≡ none) ⊎ (some x ≡ some h))) ⊎ (rest ≡ some i)
+    go true q e' = inl (some-injective s i e', inr (ap some ((eqb-eq-true_iff x h).0 q)))
+    go false q e' = inr e'
+
+-- `find` returns one of the `c` keys from `s`, which is unused or has signed `h`.
+pub find_some : (u : Used) (h s c i : ℕ)
+    → find u h s c ≡ some i
+    → (s ≤ i) × (i < s + c) × ((u i ≡ none) ⊎ (u i ≡ some h))
+unfolding find
+find_some u h s zero i e = absurd (none-ne-some i e)
+find_some u h s (suc c) i e = elim (find_step_some h s (u s) (find u h (suc s) c) i e) [
+  | inl r ↦ (omega r.0, omega r.0,
+      elim r.1 [ inl q ↦ inl (ap u (sym r.0) ∙ q) | inr q ↦ inr (ap u (sym r.0) ∙ q) ])
+  | inr r ↦ let ih = find_some u h (suc s) c i r in (omega ih.0, omega ih.1, ih.2)
+]
+
+-- What `sign` gives: a key of the message's kind, unused or already signing this hash, and the
+-- used keys with it recorded.
+pub sign_some : (u : Used) (k : Kind) (h i : ℕ) (u' : Used)
+    → sign u k h ≡ some (i, u')
+    → InRange k i × ((u i ≡ none) ⊎ (u i ≡ some h)) × (record_key u i h ≡ u')
+unfolding sign
+sign_some u k h i u' e = go (blocked_by u (excluded k)) (find u h (start k) (capacity k)) refl e
+  where
+    go : (b : Bool) (o : Option ℕ)
+        → find u h (start k) (capacity k) ≡ o
+        → cond b none (finish u h o) ≡ some (i, u')
+        → InRange k i × ((u i ≡ none) ⊎ (u i ≡ some h)) × (record_key u i h ≡ u')
+    go true o q e' = absurd (none-ne-some _ e')
+    go false none q e' = absurd (none-ne-some _ e')
+    go false (some j) q e' =
+        let p = some-injective _ _ e' in
+        let ji : j ≡ i = ap (λ x. x.0) p in
+        let f = find_some u h (start k) (capacity k) i (q ∙ ap some ji) in
+        ((f.0, f.1), f.2, ap (λ j'. record_key u j' h) (sym ji) ∙ ap (λ x. x.1) p)
+
+-- A key that has signed a hash keeps it: `sign` never makes a key sign a second message.
+pub sign_keeps : (u : Used) (k : Kind) (h i : ℕ) (u' : Used)
+    → sign u k h ≡ some (i, u')
+    → (j x : ℕ) → u j ≡ some x
+    → u' j ≡ some x
+sign_keeps u k h i u' e j x uj = go (eqb j i) refl
+  where
+    s : InRange k i × ((u i ≡ none) ⊎ (u i ≡ some h)) × (record_key u i h ≡ u')
+    s = sign_some u k h i u' e
+
+    at : u' j ≡ record_key u i h j
+    at = sym (ap (λ f. f j) s.2)
+
+    go : (b : Bool) → eqb j i ≡ b → u' j ≡ some x
+    go true q =
+        let ji = (eqb-eq-true_iff j i).0 q in
+        elim s.1 [
+          | inl n ↦ absurd (none-ne-some x (sym n ∙ ap u (sym ji) ∙ uj))
+          | inr m ↦
+              at
+              ∙ ap (λ j'. record_key u i h j') ji
+              ∙ record_key_at u i h
+              ∙ sym m
+              ∙ ap u (sym ji)
+              ∙ uj
+        ]
+    go false q = at ∙ record_key_other u i h j ((eqb-eq-false_iff j i).0 q) ∙ uj
+
+-- The signing key has signed the hash afterwards.
+pub sign_records :
+    (u : Used) (k : Kind) (h i : ℕ) (u' : Used) → sign u k h ≡ some (i, u') → u' i ≡ some h
+sign_records u k h i u' e =
+    let s = sign_some u k h i u' e in sym (ap (λ f. f i) s.2) ∙ record_key_at u i h
+
+-- A request to sign a message of a kind on a hash.
+abbrev pub Request : Type 0
+Request = Kind × ℕ
+
+-- What a run gives: the used keys at its end, and each signature as its key and hash.
+abbrev pub Outcome : Type 0
+Outcome = Used × List (ℕ × ℕ)
+
+abbrev pub run_step : ℕ → Option (ℕ × Used) → Used → (Used → Outcome) → Outcome
+run_step h none u rest = rest u
+run_step h (some p) u rest = let t = rest p.1 in (t.0, (p.0, h) ∷ t.1)
+
+-- The signer, asked to sign each request in turn, refusals included.
+unfoldable pub run : Used → List Request → Outcome
+run u [] = (u, [])
+run u (r ∷ rs) = run_step r.1 (sign u r.0 r.1) u λ v. run v rs
+
+-- A key that has signed a hash keeps it until the end of a run.
+pub run_keeps : (u : Used) (rs : List Request) (j x : ℕ) → u j ≡ some x → (run u rs).0 j ≡ some x
+unfolding run
+run_keeps u [] j x uj = uj
+run_keeps u (r ∷ rs) j x uj = go (λ v y vy. run_keeps v rs j y vy) (sign u r.0 r.1) refl
+  where
+    go :
+        ((v : Used) (y : ℕ) → v j ≡ some y → (run v rs).0 j ≡ some y)
+        → (o : Option (ℕ × Used)) → sign u r.0 r.1 ≡ o
+        → (run_step r.1 o u λ v. run v rs).0 j ≡ some x
+    go ih none e = ih u x uj
+    go ih (some p) e = ih p.1 x (sign_keeps u r.0 r.1 p.0 p.1 e j x uj)
+
+-- Every signature of a run is recorded in the used keys at its end.
+pub run_records :
+    (u : Used) (rs : List Request) (i h : ℕ) → Elem (i, h) (run u rs).1 → (run u rs).0 i ≡ some h
+unfolding run
+run_records u [] i h m = absurd m
+run_records u (r ∷ rs) i h m = go (λ v i' h' m'. run_records v rs i' h' m') (sign u r.0 r.1) refl m
+  where
+    go :
+        ((v : Used) (i' h' : ℕ) → Elem (i', h') (run v rs).1 → (run v rs).0 i' ≡ some h')
+        → (o : Option (ℕ × Used)) → sign u r.0 r.1 ≡ o
+        → Elem (i, h) (run_step r.1 o u λ v. run v rs).1
+        → (run_step r.1 o u λ v. run v rs).0 i ≡ some h
+    go ih none e m' = ih u i h m'
+    go ih (some p) e m' = elim m' [
+      | inl q ↦
+          ap (λ x. (run p.1 rs).0 x.0) q
+          ∙ run_keeps p.1 rs p.0 r.1 (sign_records u r.0 r.1 p.0 p.1 e)
+          ∙ ap (λ x. some x.1) (sym q)
+      | inr m'' ↦ ih p.1 i h m''
+    ]
+
+-- The safety half of the key budget: in any run of the signer, from any used keys, no key signs
+-- two different hashes.
+pub no_key_signs_twice : (u : Used) (rs : List Request) (i h h' : ℕ)
+    → Elem (i, h) (run u rs).1
+    → Elem (i, h') (run u rs).1
+    → h ≡ h'
+no_key_signs_twice u rs i h h' m m' =
+    some-injective h h' (sym (run_records u rs i h m) ∙ run_records u rs i h' m')
+
+-- ---- Enough keys
+
+-- The hashes signed by the `c` keys from `s`, in key order.
+abbrev pub cat : Option ℕ → List ℕ → List ℕ
+cat none xs = xs
+cat (some x) xs = x ∷ xs
+
+unfoldable pub content : Used → ℕ → ℕ → List ℕ
+content u s zero = []
+content u s (suc c) = cat (u s) (content u (suc s) c)
+
+-- None of the `c` keys from `s` is used.
+abbrev pub AllNone : Used → ℕ → ℕ → Type 0
+AllNone u s zero = Unit {0}
+AllNone u s (suc c) = (u s ≡ none) × AllNone u (suc s) c
+
+-- No used key follows an unused one among the `c` keys from `s`.
+abbrev pub Packed : Used → ℕ → ℕ → Type 0
+Packed u s zero = Unit {0}
+Packed u s (suc c) = (u s ≡ none → AllNone u (suc s) c) × Packed u (suc s) c
+
+-- Two used-key maps agree on the `c` keys from `s`.
+abbrev pub Agree : Used → Used → ℕ → ℕ → Type 0
+Agree v w s c = (j : ℕ) → s ≤ j → j < s + c → v j ≡ w j
+
+pub content_agree : (v w : Used) (s c : ℕ) → Agree v w s c → content v s c ≡ content w s c
+unfolding content
+content_agree v w s zero a = refl
+content_agree v w s (suc c) a =
+    ap₂ cat (a s omega omega) (content_agree v w (suc s) c λ j p q. a j omega omega)
+
+pub all_none_agree : (v w : Used) (s c : ℕ) → Agree v w s c → AllNone v s c → AllNone w s c
+all_none_agree v w s zero a n = tt
+all_none_agree v w s (suc c) a n =
+    (sym (a s omega omega) ∙ n.0, all_none_agree v w (suc s) c (λ j p q. a j omega omega) n.1)
+
+pub packed_agree : (v w : Used) (s c : ℕ) → Agree v w s c → Packed v s c → Packed w s c
+packed_agree v w s zero a p = tt
+packed_agree v w s (suc c) a p =
+    (λ q. all_none_agree v w (suc s) c (λ j x y. a j omega omega) (p.0 (a s omega omega ∙ q)),
+      packed_agree v w (suc s) c (λ j x y. a j omega omega) p.1)
+
+pub all_none_content : (u : Used) (s c : ℕ) → AllNone u s c → content u s c ≡ []
+unfolding content
+all_none_content u s zero n = refl
+all_none_content u s (suc c) n =
+    ap (λ o. cat o (content u (suc s) c)) n.0 ∙ all_none_content u (suc s) c n.1
+
+pub all_none_empty : (s c : ℕ) → AllNone (λ j. none) s c
+all_none_empty s zero = tt
+all_none_empty s (suc c) = (refl, all_none_empty (suc s) c)
+
+pub packed_empty : (s c : ℕ) → Packed (λ j. none) s c
+packed_empty s zero = tt
+packed_empty s (suc c) = (λ q. all_none_empty (suc s) c, packed_empty (suc s) c)
+
+-- A step of `find` past a used key means that key signed another hash.
+find_step_miss :
+    (h s x : ℕ) (rest : Option ℕ) → find_step h s (some x) rest ≡ none → (x ≡ h → ⊥) × (rest ≡ none)
+find_step_miss h s x rest e = go (eqb x h) refl e
+  where
+    go : (b : Bool) → eqb x h ≡ b → cond b (some s) rest ≡ none → (x ≡ h → ⊥) × (rest ≡ none)
+    go true q e' = absurd (some-ne-none s e')
+    go false q e' = ((eqb-eq-false_iff x h).0 q, e')
+
+find_step_hit : (h s x : ℕ) (rest : Option ℕ) → x ≡ h → find_step h s (some x) rest ≡ some s
+find_step_hit h s x rest p = go (eqb x h) refl
+  where
+    go : (b : Bool) → eqb x h ≡ b → cond b (some s) rest ≡ some s
+    go true q = refl
+    go false q = absurd ((eqb-eq-false_iff x h).0 q p)
+
+-- If `find` finds no key, all keys are used, each by another hash.
+pub find_none : (u : Used) (h s c : ℕ)
+    → find u h s c ≡ none
+    → (length (content u s c) ≡ c) × (Elem h (content u s c) → ⊥)
+unfolding find content
+find_none u h s zero e = (refl, λ m. m)
+find_none u h s (suc c) e = go (find_none u h (suc s) c) (u s) e
+  where
+    go :
+        (find u h (suc s) c ≡ none
+          → (length (content u (suc s) c) ≡ c) × (Elem h (content u (suc s) c) → ⊥))
+        → (o : Option ℕ) → find_step h s o (find u h (suc s) c) ≡ none
+        → (length (cat o (content u (suc s) c)) ≡ suc c)
+          × (Elem h (cat o (content u (suc s) c)) → ⊥)
+    go ih none e' = absurd (some-ne-none s e')
+    go ih (some x) e' =
+        let r = find_step_miss h s x _ e' in
+        let i = ih r.1 in (ap suc i.0, λ m. elim m [ inl p ↦ r.0 (sym p) | inr m' ↦ i.1 m' ])
+
+-- If `find` picks an unused key, it is the first one: the hashes of the range gain `h` at the
+-- end, `h` wasn't among them, and the used keys still come first.
+pub insert : (u : Used) (h s c i : ℕ)
+    → find u h s c ≡ some i
+    → u i ≡ none
+    → Packed u s c
+    → (content (record_key u i h) s c ≡ content u s c ++ [ h ])
+      × (Elem h (content u s c) → ⊥)
+      × Packed (record_key u i h) s c
+unfolding find content
+insert u h s zero i e n p = absurd (none-ne-some i e)
+insert u h s (suc c) i e n p = go (λ e' p'. insert u h (suc s) c i e' n p') (u s) refl e
+  where
+    go :
+        (find u h (suc s) c ≡ some i
+          → Packed u (suc s) c
+          → (content (record_key u i h) (suc s) c ≡ content u (suc s) c ++ [ h ])
+            × (Elem h (content u (suc s) c) → ⊥)
+            × Packed (record_key u i h) (suc s) c)
+        → (o : Option ℕ) → u s ≡ o
+        → find_step h s o (find u h (suc s) c) ≡ some i
+        → (cat (record_key u i h s) (content (record_key u i h) (suc s) c)
+            ≡ cat (u s) (content u (suc s) c) ++ [ h ])
+          × (Elem h (cat (u s) (content u (suc s) c)) → ⊥)
+          × (((record_key u i h s ≡ none) → AllNone (record_key u i h) (suc s) c)
+              × Packed (record_key u i h) (suc s) c)
+    go ih none q e' =
+        let si : s ≡ i = some-injective s i e' in
+        let at : record_key u i h s ≡ some h = ap (record_key u i h) si ∙ record_key_at u i h in
+        let agree : Agree (record_key u i h) u (suc s) c =
+          λ j x y. record_key_other u i h j λ ji. absurd (omega (ji, si)) in
+        let empty : content u (suc s) c ≡ [] = all_none_content u (suc s) c (p.0 q) in
+        let old : cat (u s) (content u (suc s) c) ≡ [] =
+          ap (λ o. cat o (content u (suc s) c)) q ∙ empty in
+        (ap₂ cat at (content_agree (record_key u i h) u (suc s) c agree ∙ empty)
+            ∙ sym (ap (λ l. l ++ [ h ]) old),
+          λ m. subst (λ l. Elem h l) old m, (λ z. absurd (some-ne-none h (sym at ∙ z)),
+          packed_agree u (record_key u i h) (suc s) c (λ j x y. sym (agree j x y)) p.1))
+    go ih (some x) q e' = elim (find_step_some h s (some x) (find u h (suc s) c) i e') [
+      | inl r ↦ absurd (none-ne-some x (sym n ∙ ap u (sym r.0) ∙ q))
+      | inr r ↦
+          let later = find_some u h (suc s) c i r in
+          let at : record_key u i h s ≡ some x =
+            record_key_other u i h s (λ si. absurd (omega (si, later.0))) ∙ q in
+          let i' = ih r p.1 in
+          let miss : x ≡ h → ⊥ = λ xh. absurd (
+            none-ne-some x (
+              sym n ∙ ap u (sym (some-injective s i (sym (find_step_hit h s x _ xh) ∙ e'))) ∙ q)) in
+          (ap₂ cat at i'.0 ∙ sym (ap (λ o. cat o (content u (suc s) c) ++ [ h ]) q),
+            λ m. elim (subst (λ o. Elem h (cat o (content u (suc s) c))) q m) [
+              | inl hx ↦ miss (sym hx)
+              | inr m' ↦ i'.1 m'
+            ],
+            (λ z. absurd (some-ne-none x (sym at ∙ z)), i'.2))
+    ]
+
+-- A signature comes from the key that `find` picked in the kind's range.
+pub sign_find : (u : Used) (k : Kind) (h i : ℕ) (u' : Used)
+    → sign u k h ≡ some (i, u')
+    → find u h (start k) (capacity k) ≡ some i
+unfolding sign
+sign_find u k h i u' e = go (blocked_by u (excluded k)) (find u h (start k) (capacity k)) refl e
+  where
+    go : (b : Bool) (o : Option ℕ)
+        → find u h (start k) (capacity k) ≡ o
+        → cond b none (finish u h o) ≡ some (i, u')
+        → find u h (start k) (capacity k) ≡ some i
+    go true o q e' = absurd (none-ne-some _ e')
+    go false none q e' = absurd (none-ne-some _ e')
+    go false (some j) q e' = q ∙ ap some (ap (λ x. x.0) (some-injective _ _ e'))
+
+-- Recording a hash that the key already signed changes nothing.
+pub record_key_same : (u : Used) (i h : ℕ) → u i ≡ some h → record_key u i h ≡ u
+record_key_same u i h m = fun_ext λ j. go j (eqb j i) refl
+  where
+    go : (j : ℕ) (b : Bool) → eqb j i ≡ b → cond b (some h) (u j) ≡ u j
+    go j true q = sym m ∙ ap u (sym ((eqb-eq-true_iff j i).0 q))
+    go j false q = refl
+
+-- The invariant behind the budget, for kind `k` and the hashes `B` a correct validator signs
+-- with it: the kind's used keys come first and hold distinct hashes, all from `B`.
+abbrev pub Inv : Kind → List ℕ → Used → Type 0
+Inv k B u =
+    Distinct (content u (start k) (capacity k))
+    × Sub (content u (start k) (capacity k)) B
+    × Packed u (start k) (capacity k)
+
+pub inv_empty : (k : Kind) (B : List ℕ) → Inv k B λ j. none
+inv_empty k B =
+    let e =
+      all_none_content (λ j. none) (start k) (capacity k) (all_none_empty (start k) (capacity k)) in
+    (subst (λ l. Distinct l) (sym e) tt, subst (λ l. Sub l B) (sym e) λ x m. absurd m,
+      packed_empty (start k) (capacity k))
+
+-- Keys of other kinds changing leaves the invariant as it was.
+inv_agree :
+    (k : Kind) (B : List ℕ) (u w : Used) → Agree u w (start k) (capacity k) → Inv k B u → Inv k B w
+inv_agree k B u w a v =
+    let e = content_agree u w (start k) (capacity k) a in
+    (subst (λ l. Distinct l) e v.0, subst (λ l. Sub l B) e v.1,
+      packed_agree u w (start k) (capacity k) a v.2)
+
+-- Signing a message of kind `k` on a hash from `B` keeps the invariant.
+inv_same : (k : Kind) (B : List ℕ) (u : Used) (h i : ℕ)
+    → Inv k B u
+    → Elem h B
+    → find u h (start k) (capacity k) ≡ some i
+    → Inv k B (record_key u i h)
+inv_same k B u h i v b e = elim (find_some u h (start k) (capacity k) i e).2 [
+  | inl n ↦
+      let r = insert u h (start k) (capacity k) i e n v.2 in
+      (subst (λ l. Distinct l) (sym r.0) (distinct-snoc _ h v.0 r.1),
+        subst (λ l. Sub l B) (sym r.0) (sub-snoc _ B h v.1 b), r.2)
+  | inr m ↦ subst (λ w. Inv k B w) (sym (record_key_same u i h m)) v
+]
+
+-- A key is below a kind's range, in it, or above it.
+pub range_cases : (k : Kind) (i : ℕ) → (i < start k) ⊎ (InRange k i ⊎ (start k + capacity k ≤ i))
+range_cases k i = low (ltb i (start k)) refl (high (ltb i (start k + capacity k)) refl)
+  where
+    high : (b : Bool)
+        → ltb i (start k + capacity k) ≡ b
+        → start k ≤ i
+        → InRange k i ⊎ (start k + capacity k ≤ i)
+    high true q ge = inl (ge, (ltb-eq-true_iff i (start k + capacity k)).0 q)
+    high false q ge = inr ((ltb-eq-false_iff i (start k + capacity k)).0 q)
+
+    low : (b : Bool)
+        → ltb i (start k) ≡ b
+        → (start k ≤ i → InRange k i ⊎ (start k + capacity k ≤ i))
+        → (i < start k) ⊎ (InRange k i ⊎ (start k + capacity k ≤ i))
+    low true q rest = inl ((ltb-eq-true_iff i (start k)).0 q)
+    low false q rest = inr (rest ((ltb-eq-false_iff i (start k)).0 q))
+
+-- Any signature keeps the invariant of kind `k`, if a message of kind `k` signs a hash of `B`.
+pub inv_step : (k : Kind) (B : List ℕ) (u : Used) (k' : Kind) (h i : ℕ) (u' : Used)
+    → Inv k B u
+    → (k' ≡ k → Elem h B)
+    → sign u k' h ≡ some (i, u')
+    → Inv k B u'
+inv_step k B u k' h i u' v b e =
+    let s = sign_some u k' h i u' e in
+    let outside : (i < start k) ⊎ (start k + capacity k ≤ i) → Inv k B (record_key u i h) = λ o.
+      inv_agree k B u (record_key u i h)
+        (λ j x y. sym (
+          record_key_other u i h j λ ji. elim o [
+            | inl lt ↦ absurd (omega (ji, x, lt))
+            | inr gt ↦ absurd (omega (ji, y, gt))
+          ]))
+        v in
+    subst (λ w. Inv k B w) s.2
+      (elim (range_cases k i) [
+        | inl lt ↦ outside (inl lt)
+        | inr r ↦ elim r [
+          | inl inside ↦
+              let p = disjoint k' k i s.0 inside in
+              inv_same k B u h i v (b p)
+                (subst (λ κ. find u h (start κ) (capacity κ) ≡ some i) p (sign_find u k' h i u' e))
+          | inr gt ↦ outside (inr gt)
+        ]
+      ])
+
+-- With the invariant, a message on a hash of `B`, where `B` has no more hashes than the kind
+-- has keys, finds a key: the signer refuses it only for the notarization/skip exclusion.
+pub signs_within_budget : (k : Kind) (B : List ℕ) (u : Used) (h : ℕ)
+    → length B ≤ capacity k
+    → Inv k B u
+    → Elem h B
+    → blocked_by u (excluded k) ≡ false
+    → sign u k h ≡ none
+    → ⊥
+unfolding sign
+signs_within_budget k B u h len v b free e =
+    go (blocked_by u (excluded k)) (find u h (start k) (capacity k)) free refl e
+  where
+    go : (c : Bool) (o : Option ℕ)
+        → c ≡ false
+        → find u h (start k) (capacity k) ≡ o
+        → cond c none (finish u h o) ≡ none
+        → ⊥
+    go true o f q e' = absurd (std.Bool.true≢false f)
+    go false (some j) f q e' = some-ne-none _ e'
+    go false none f q e' =
+        let full = find_none u h (start k) (capacity k) q in
+        let content' = content u (start k) (capacity k) in
+        absurd (
+          omega (len, full.0,
+            pigeonhole (h ∷ content') B (full.1, v.0)
+              λ z m. elim m [ inl p ↦ subst (λ y. Elem y B) (sym p) b | inr m' ↦ v.1 z m' ]))
+
+abbrev pub refusal_step :
+    Request → Used → Option (ℕ × Used) → (Used → List (Request × Used)) → List (Request × Used)
+refusal_step r u none rest = (r, u) ∷ rest u
+refusal_step r u (some p) rest = rest p.1
+
+-- The requests a run refuses, each with the used keys when it was refused.
+unfoldable pub refusals : Used → List Request → List (Request × Used)
+refusals u [] = []
+refusals u (r ∷ rs) = refusal_step r u (sign u r.0 r.1) λ v. refusals v rs
+
+refusals_from : (k : Kind) (B : List ℕ)
+    → length B ≤ capacity k
+    → (u : Used) → Inv k B u
+    → (rs : List Request) → ((r : Request) → Elem r rs → r.0 ≡ k → Elem r.1 B)
+    → (r : Request) (w : Used) → Elem (r, w) (refusals u rs)
+    → r.0 ≡ k
+    → blocked_by w (excluded k) ≡ true
+unfolding refusals
+refusals_from k B len u v [] hb r w m rk = absurd m
+refusals_from k B len u v (r₀ ∷ rs) hb r w m rk =
+    go (λ u' v' m'. refusals_from k B len u' v' rs (λ r' e. hb r' (inr e)) r w m' rk)
+      (sign u r₀.0 r₀.1) refl m
+  where
+    decide : (c : Bool)
+        → blocked_by u (excluded k) ≡ c
+        → (blocked_by u (excluded k) ≡ false → ⊥)
+        → w ≡ u
+        → blocked_by w (excluded k) ≡ true
+    decide true q f wu = ap (λ x. blocked_by x (excluded k)) wu ∙ q
+    decide false q f wu = absurd (f q)
+
+    go :
+        ((u' : Used) → Inv k B u' → Elem (r, w) (refusals u' rs) → blocked_by w (excluded k) ≡ true)
+        → (o : Option (ℕ × Used)) → sign u r₀.0 r₀.1 ≡ o
+        → Elem (r, w) (refusal_step r₀ u o λ u'. refusals u' rs)
+        → blocked_by w (excluded k) ≡ true
+    go ih none e m' = elim m' [
+      | inl q ↦
+          let r₀k : r₀.0 ≡ k = sym (ap (λ x. x.0.0) q) ∙ rk in
+          let wu : w ≡ u = ap (λ x. x.1) q in
+          decide (blocked_by u (excluded k)) refl
+            (λ free.
+              signs_within_budget k B u r₀.1 len v (hb r₀ (inl refl) r₀k) free
+                (subst (λ κ. sign u κ r₀.1 ≡ none) r₀k e))
+            wu
+      | inr m'' ↦ ih u v m''
+    ]
+    go ih (some p) e m' = ih p.1 (inv_step k B u r₀.0 r₀.1 p.0 p.1 v (hb r₀ (inl refl)) e) m'
+
+-- The budget half of the key budget: if, among the requests of a run from fresh keys, those of
+-- kind `k` sign no more different hashes than the kind has keys (all of them are in a list `B`
+-- no longer than that), the signer refuses none of them for want of a key. It refuses one only
+-- if it is a notarization vote after a skip vote of the slot, or the other way round.
+pub keys_suffice : (k : Kind) (B : List ℕ) (rs : List Request)
+    → length B ≤ capacity k
+    → ((r : Request) → Elem r rs → r.0 ≡ k → Elem r.1 B)
+    → (r : Request) (w : Used) → Elem (r, w) (refusals (λ j. none) rs)
+    → r.0 ≡ k
+    → blocked_by w (excluded k) ≡ true
+keys_suffice k B rs len hb = refusals_from k B len (λ j. none) (inv_empty k B) rs hb
+
+-- In particular, the signer never refuses a request of a kind other than the notarization and
+-- skip votes, while the budget holds.
+pub never_refused : (k : Kind) (B : List ℕ) (rs : List Request)
+    → excluded k ≡ none
+    → length B ≤ capacity k
+    → ((r : Request) → Elem r rs → r.0 ≡ k → Elem r.1 B)
+    → (r : Request) (w : Used) → Elem (r, w) (refusals (λ j. none) rs)
+    → r.0 ≡ k
+    → ⊥
+never_refused k B rs x len hb r w m rk =
+    std.Bool.false≢true (sym (ap (blocked_by w) x) ∙ keys_suffice k B rs len hb r w m rk)
+
+-- ---- Notarization and skip votes
+
+-- At most one of the notarization vote's key (0) and the skip vote's key (9) is used.
+abbrev pub Exclusive : Used → Type 0
+Exclusive u = (u 0 ≡ none) ⊎ (u 9 ≡ none)
+
+-- A signature passes the exclusion check before it is given.
+pub sign_unblocked : (u : Used) (k : Kind) (h i : ℕ) (u' : Used)
+    → sign u k h ≡ some (i, u')
+    → blocked_by u (excluded k) ≡ false
+unfolding sign
+sign_unblocked u k h i u' e = go (blocked_by u (excluded k)) refl e
+  where
+    go : (b : Bool)
+        → blocked_by u (excluded k) ≡ b
+        → cond b none (finish u h (find u h (start k) (capacity k))) ≡ some (i, u')
+        → blocked_by u (excluded k) ≡ false
+    go true q e' = absurd (none-ne-some _ e')
+    go false q e' = q
+
+none_of_not_some : (o : Option ℕ) → is_some o ≡ false → o ≡ none
+none_of_not_some none q = refl
+none_of_not_some (some x) q = absurd (std.Bool.true≢false q)
+
+exclusive_other : (u : Used) (h i : ℕ) (u' : Used)
+    → (i ≡ 0 → ⊥)
+    → (i ≡ 9 → ⊥)
+    → record_key u i h ≡ u'
+    → Exclusive u
+    → Exclusive u'
+exclusive_other u h i u' n0 n9 q x =
+    let keep : (j : ℕ) → (j ≡ i → ⊥) → u' j ≡ u j =
+      λ j n. sym (ap (λ f. f j) q) ∙ record_key_other u i h j n in
+    elim x [
+      | inl a ↦ inl (keep 0 (λ p. n0 (sym p)) ∙ a)
+      | inr b ↦ inr (keep 9 (λ p. n9 (sym p)) ∙ b)
+    ]
+
+-- Each signature keeps the exclusion.
+pub exclusive_step : (k : Kind) (u : Used) (h i : ℕ) (u' : Used)
+    → sign u k h ≡ some (i, u')
+    → Exclusive u
+    → Exclusive u'
+exclusive_step notar_vote u h i u' e x =
+    let s = sign_some u notar_vote h i u' e in
+    let free : u 9 ≡ none = none_of_not_some (u 9) (sign_unblocked u notar_vote h i u' e) in
+    inr (sym (ap (λ f. f 9) s.2) ∙ record_key_other u i h 9 (λ p. absurd (omega (p, s.0.1))) ∙ free)
+exclusive_step skip_vote u h i u' e x =
+    let s = sign_some u skip_vote h i u' e in
+    let free : u 0 ≡ none = none_of_not_some (u 0) (sign_unblocked u skip_vote h i u' e) in
+    inl (sym (ap (λ f. f 0) s.2) ∙ record_key_other u i h 0 (λ p. absurd (omega (p, s.0.0))) ∙ free)
+exclusive_step notar_fallback_vote u h i u' e x =
+    let s = sign_some u notar_fallback_vote h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+exclusive_step notar_approval u h i u' e x =
+    let s = sign_some u notar_approval h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+exclusive_step notar_fallback_approval u h i u' e x =
+    let s = sign_some u notar_fallback_approval h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+exclusive_step skip_fallback_vote u h i u' e x =
+    let s = sign_some u skip_fallback_vote h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+exclusive_step skip_approval u h i u' e x =
+    let s = sign_some u skip_approval h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+exclusive_step final_vote u h i u' e x =
+    let s = sign_some u final_vote h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+exclusive_step final_approval u h i u' e x =
+    let s = sign_some u final_approval h i u' e in
+    exclusive_other u h i u' (λ p. absurd (omega (p, s.0.0, s.0.1)))
+      (λ p. absurd (omega (p, s.0.0, s.0.1))) s.2 x
+
+pub run_exclusive : (u : Used) (rs : List Request) → Exclusive u → Exclusive (run u rs).0
+unfolding run
+run_exclusive u [] x = x
+run_exclusive u (r ∷ rs) x = go (λ v y. run_exclusive v rs y) (sign u r.0 r.1) refl
+  where
+    go :
+        ((v : Used) → Exclusive v → Exclusive (run v rs).0)
+        → (o : Option (ℕ × Used)) → sign u r.0 r.1 ≡ o
+        → Exclusive (run_step r.1 o u λ v. run v rs).0
+    go ih none e = ih u x
+    go ih (some p) e = ih p.1 (exclusive_step r.0 u r.1 p.0 p.1 e x)
+
+-- A run from fresh keys never signs both a notarization vote and a skip vote of the slot.
+pub never_notar_and_skip : (rs : List Request) (h h' : ℕ)
+    → Elem (0, h) (run (λ j. none) rs).1
+    → Elem (9, h') (run (λ j. none) rs).1
+    → ⊥
+never_notar_and_skip rs h h' m m' = elim (run_exclusive (λ j. none) rs (inl refl)) [
+  | inl a ↦ none-ne-some h (sym a ∙ run_records (λ j. none) rs 0 h m)
+  | inr b ↦ none-ne-some h' (sym b ∙ run_records (λ j. none) rs 9 h' m')
+]

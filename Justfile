@@ -1,4 +1,4 @@
-# Local task runner for alpenglow. Run `just` to list recipes.
+# Local task runner for Rattleglow. Run `just` to list recipes.
 # Bootstrap `just` itself with `cargo install just`; then run `just setup` to
 # install the rest of the dev toolchain.
 
@@ -53,20 +53,78 @@ license:
     set -euo pipefail
     fail=0
     while IFS= read -r f; do
-        # Python uses '#' line comments; everything else uses '//'.
+        # Python uses '#' line comments, AnTT '--', everything else '//'.
         case "$f" in
             *.py) c='#' ;;
+            *.antt) c='--' ;;
             *)    c='//' ;;
         esac
         line1="" line2=""
         { IFS= read -r line1; IFS= read -r line2; } < "$f" || true
-        if [ "$line1" != "$c Copyright (c) Anza Technology, Inc." ] \
+        # Files from upstream keep Anza's line; files new in Rattleglow carry their own.
+        if { [ "$line1" != "$c Copyright (c) Anza Technology, Inc." ] \
+                && [ "$line1" != "$c Copyright (c) Rattleglow contributors" ]; } \
             || [ "$line2" != "$c SPDX-License-Identifier: Apache-2.0" ]; then
             echo "missing/malformed license header: $f" >&2
             fail=1
         fi
-    done < <(git ls-files --cached --others --exclude-standard -- '*.rs' '*.py')
-    [ "$fail" -eq 0 ] || { echo "Headers must match src/lib.rs (Copyright line + SPDX-License-Identifier)." >&2; exit 1; }
+    done < <(git ls-files --cached --others --exclude-standard -- '*.rs' '*.py' '*.antt')
+    [ "$fail" -eq 0 ] || { echo "Headers must be a Copyright line (upstream files: Anza Technology, Inc.; new files: Rattleglow contributors) and an SPDX-License-Identifier line." >&2; exit 1; }
+
+# Rattle commit whose AnTT checker and standard library check proofs/.
+rattle_rev := "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+
+# Check the AnTT proofs in proofs/. The first run fetches Rattle and builds AnTT (about 15 minutes, 4 GB of memory).
+proofs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -e .antt/rattle ]; then
+        git init -q .antt/rattle
+        git -C .antt/rattle fetch -q --depth 1 https://github.com/anthropics/rattle {{rattle_rev}}
+        git -C .antt/rattle checkout -q FETCH_HEAD
+    fi
+    rev=$(git -C .antt/rattle rev-parse HEAD)
+    [ "$rev" = "{{rattle_rev}}" ] || { echo ".antt/rattle is at $rev, not {{rattle_rev}}: remove it and run again" >&2; exit 1; }
+    (cd .antt/rattle/antt && cargo build --release --package antt)
+    antt=$PWD/.antt/rattle/antt/target/release/antt
+    cd proofs
+    "$antt" fmt --check src/*.antt
+    # --no-cache: check every declaration, imports included, rather than trusting a cached verdict.
+    "$antt" check --no-cache src
+
+# Uses the AnTT that `just proofs` builds.
+# Check the votor's rules in rattle/votor/logic, and its bridge to `Run` in rattle/votor/bridge.
+votor-logic:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -x .antt/rattle/antt/target/release/antt ] || just proofs
+    antt=$PWD/.antt/rattle/antt/target/release/antt
+    for lib in rattle/votor/logic rattle/votor/bridge; do
+        (cd "$lib" && "$antt" fmt --check src/*.antt && "$antt" check --no-cache src)
+    done
+
+# Needs a Rattle checkout at `rattle_rev` in .rattle with its compiler built (`rattle/bootstrap.sh`
+# there: hours, and about 30 GB of memory). Building checks every proof of the contracts; it fails
+# on an open goal or a hole, and the grep below on an axiom or an unproved target other than the
+# replay binaries, which only read and print.
+# Build and check the Rattle votor and Ax verifier, then test them against the Rust code.
+rattle: votor-logic _lockfile
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -x .rattle/rattle/build/rattle ] || { echo "no compiler in .rattle/rattle/build: check out Rattle at {{rattle_rev}} in .rattle and run rattle/bootstrap.sh there" >&2; exit 1; }
+    rev=$(git -C .rattle rev-parse HEAD)
+    [ "$rev" = "{{rattle_rev}}" ] || { echo ".rattle is at $rev, not {{rattle_rev}}" >&2; exit 1; }
+    if grep -rnE 'proved *= *False|unproved|axioms' --include=BUILD.bazel rattle/votor rattle/ax \
+        | grep -vE '^rattle/(votor|ax)/replay/BUILD.bazel:[0-9]*: *proved = False,$'; then
+        echo "only the replay binaries may be unproved" >&2
+        exit 1
+    fi
+    (cd rattle/votor && bazel build //:votor //replay)
+    (cd rattle/ax && bazel build //:ax //replay)
+    RATTLE_VOTOR=$PWD/rattle/votor/bazel-bin/replay/replay \
+        RATTLE_AX=$PWD/rattle/ax/bazel-bin/replay/replay \
+        cargo nextest run --lib --release --run-ignored only \
+        -E 'test(rattle_votor_agrees) | test(rattle_ax_agrees)' --no-capture
 
 # Lint the GitHub Actions workflows.
 actionlint:
@@ -91,21 +149,27 @@ test-smoke: _lockfile
 
 # Performance-sensitive tests that must run sequentially, in release mode.
 test-sequential: _lockfile
-    RUST_BACKTRACE=1 cargo nextest run --release --jobs=1 --run-ignored=only \
+    RUST_BACKTRACE=1 cargo nextest run --all-features --release --jobs=1 --run-ignored=only \
         network::simulated::core::tests::asymmetric \
         network::simulated::core::tests::symmetric \
         network::simulated::token_bucket::tests::extreme_rate \
         max_crashes \
+        one_byzantine_validator \
         repair::tests::repair_large_block \
-        three_nodes_crash
+        three_nodes_crash \
+        two_byzantine_validators
 
 # What CI runs: fast + doc + smoke + sequential.
 test-ci: test test-doc test-smoke test-sequential
 
+# Write the conformance test vectors in vectors/ again, after an intended change.
+vectors:
+    UPDATE_VECTORS=1 cargo test --lib vectors::vectors_match
+
 # Full slow suite (release ignored-only then fast). May take ~10 minutes.
 test-slow:
-    cargo nextest run --release --jobs=1 --run-ignored=only
-    RUST_BACKTRACE=1 cargo nextest run
+    cargo nextest run --all-features --release --jobs=1 --run-ignored=only
+    RUST_BACKTRACE=1 cargo nextest run --all-features
 
 # Run the fast + sequential suite 50 times to surface flaky tests.
 test-many:
@@ -118,6 +182,69 @@ test-many:
             exit 1
         fi
     done
+
+# Plants known bugs, one at a time, and checks that the tests catch each: the pool's thresholds
+# and liveness duties (the adversarial simulation), and the votor's rules that the safety and liveness proofs take
+# as hypotheses (`follows_proved_rules`, `parent_ready_leads_to_votes_in_its_window`). Restores
+# the files afterwards.
+mutation-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pool=src/consensus/pool/slot_state.rs
+    votor=src/consensus/votor.rs
+    core=src/consensus/votor/logic.rs
+    events=src/consensus/pool.rs
+    backups=$(mktemp -d)
+    cp "$pool" "$backups/pool"
+    cp "$votor" "$backups/votor"
+    cp "$core" "$backups/core"
+    cp "$events" "$backups/events"
+    restore() { cp "$backups/pool" "$pool"; cp "$backups/votor" "$votor"; cp "$backups/core" "$core"; cp "$backups/events" "$events"; }
+    trap 'restore; rm -rf "$backups"' EXIT
+    trap 'exit 1' INT TERM
+    # name@file@test filter@from@to
+    mutants=(
+        "weak cert from 7% of approvals@$pool@adversarial_tests@is_weakest_quorum(stake) &&@is_weakest_quorum(stake + stake + stake) &&"
+        "strong cert from 20% of approvals@$pool@adversarial_tests@let strong_now = epoch_info.is_quorum(@let strong_now = epoch_info.is_weakest_quorum("
+        "notarization at 40%@$pool@adversarial_tests@is_quorum(notar_stake) && self.certificates.notar.is_none()@is_weak_quorum(notar_stake) && self.certificates.notar.is_none()"
+        "safe-to-notar below 20% notar@$pool@adversarial_tests@if !self.epoch_info.epoch_info().is_weakest_quorum(notar_stake) {@if false {"
+        "skip cert at 40%@$pool@adversarial_tests@is_quorum(total_skip_stake)@is_weak_quorum(total_skip_stake)"
+        "finalization at 40%@$pool@adversarial_tests@.is_quorum(self.votes.stakes().finalize)@.is_weak_quorum(self.votes.stakes().finalize)"
+        "safe-to-skip at 20%@$pool@adversarial_tests@.is_weak_quorum(self.votes.stakes().notar_or_skip@.is_weakest_quorum(self.votes.stakes().notar_or_skip"
+        "fast finalization at 60%@$pool@adversarial_tests@is_strong_quorum(notar_stake)@is_quorum(notar_stake)"
+        "no SafeToNotar after the own vote@$pool@adversarial_tests@if voter == self.epoch_info.own_id() {@if false {"
+        "no finalization cert@$pool@adversarial_tests@.is_quorum(self.votes.stakes().finalize)@.is_quorum(self.votes.stakes().finalize) && false"
+        "no skip approval@$events@adversarial_tests@self.send_votor_event(PoolEvent::Approve(slot, approval))@if approval != ApprovalKind::Skip { self.send_votor_event(PoolEvent::Approve(slot, approval)).await; } async {}"
+        "no ParentReady from strong certs@$events@adversarial_tests@self.send_parent_ready_events(new_parents_ready).await;@let _ = new_parents_ready;"
+        "notarization with a parent from an earlier slot@$core@follows_proved_rules@} else if *parent_slot != slot.prev()@} else if false"
+        "notarization without voting for the parent@$core@follows_proved_rules@!= Some(parent_hash)@!= Some(parent_hash) && false"
+        "notarization without ParentReady@$core@follows_proved_rules@if !valid_parent {@if false {"
+        "skip vote after a vote in the slot@$core@follows_proved_rules@            if self.has_voted(s) {@            if false {"
+        "finalization after a fallback vote@$core@follows_proved_rules@let not_bad = !state.is_some_and(|s| s.bad_window);@let not_bad = true;"
+        "finalization without a notarization cert@$core@follows_proved_rules@let notarized = state.and_then(|s| s.block_notarized.as_ref()) == Some(hash);@let notarized = true;"
+        "finalization without a notarization vote@$core@follows_proved_rules@let voted_notar = state.and_then(|s| s.voted_notar.as_ref()) == Some(hash);@let voted_notar = true;"
+        "fallback vote after finalization@$core@follows_proved_rules@slot < self.first_unpruned_slot() || self.is_retired(slot)@slot < self.first_unpruned_slot()"
+        "no timeouts on ParentReady@$core@parent_ready_leads_to_votes_in_its_window@fx.set_timeouts(slot);@let _ = slot;"
+        "no vote on timeout@$core@follows_proved_rules@if !self.has_voted(slot) {@if false {"
+        "no skip-fallback vote on SafeToSkip@$core@follows_proved_rules@fx.cast(Intent::SkipFallback(slot));@let _ = slot;"
+        "no notar-fallback vote on SafeToNotar@$core@follows_proved_rules@fx.cast(Intent::NotarFallback(slot, hash));@let _ = hash;"
+        "timeouts 10 ms late@$votor@follows_timed_rules@tokio::time::sleep(DELTA_BLOCK.saturating_sub(DELTA_FIRST_SLICE)).await;@tokio::time::sleep(DELTA_BLOCK).await;"
+        "crashed-leader skip despite a shred@$core@follows_timed_rules@if !self.received_shred(slot) && !self.has_voted(slot) {@if !self.has_voted(slot) {"
+        "slot retired on a skip vote@$core@follows_proved_rules@state.bad_window = true;@state.bad_window = true; state.retired = true;"
+    )
+    survived=0
+    for mutant in "${mutants[@]}"; do
+        IFS='@' read -r name file test from to <<< "$mutant"
+        restore
+        python3 -c 'import sys; p, a, b = sys.argv[1:]; s = open(p).read(); assert a in s, a; open(p, "w").write(s.replace(a, b))' "$file" "$from" "$to"
+        if cargo test --release --all-features --lib "$test" >/dev/null 2>&1; then
+            echo "SURVIVED: $name"
+            survived=$((survived + 1))
+        else
+            echo "caught:   $name"
+        fi
+    done
+    exit "$survived"
 
 # Build all fuzz targets (compile-check only).
 fuzz-build:
@@ -146,6 +273,11 @@ bench-build: _lockfile
 # Run benchmarks (divan). For local profiling only.
 bench:
     cargo bench --features test-utils
+
+# Latency of Quantumglow against Alpenglow in one model, on Solana's validators and ping
+# data (needs ./download_data.sh). Writes data/output/simulations/latency/*-comparison.csv.
+sim-quantumglow runs="100":
+    cargo run --release --features "cli simulations" --bin simulations -- --quantumglow --quantumglow-runs {{runs}}
 
 # Generate an HTML coverage report and open it.
 coverage:

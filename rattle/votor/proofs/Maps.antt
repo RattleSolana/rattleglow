@@ -1,0 +1,135 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a look-up in a map keyed by `u64` finds after the changes that the votor makes.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, nat_cmp
+from Rattle.std.specs.Collections.BTree use lookup
+from Rattle.std.specs.Collections.KeyRanges use not_below
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, get_or, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+
+-- `some` is injective.
+pub some_inj : {A : Type 0} (a b : A) → some a ≡ some b → a ≡ b
+some_inj a b p = ap (λ o. get_or o a) p
+
+pub eqb_same : (x : ℕ) → eqb x x ≡ true
+eqb_same x = (eqb-eq-true_iff x x).1 refl
+
+-- An option that isn't `some`.
+pub is_some_false : {A : Type 0} (o : Option A) → Rattle.std.specs.Collections.BTree.is_some o ≡ false → o ≡ none
+is_some_false none e = refl
+is_some_false (some a) e = absurd (std.Bool.true≢false e)
+
+-- A false `ltb`.
+pub ltb_false : (x y : ℕ) → ltb x y ≡ false → ¬ (x < y)
+ltb_false x y p lt = false≢true (sym p ∙ (ltb-eq-true_iff x y).1 lt)
+
+-- How `nat_cmp` falls.
+pub nat_cmp_cases : (x y : ℕ)
+    → ((x < y) × (nat_cmp x y ≡ Less)) ⊎ ((x ≡ y) × (nat_cmp x y ≡ Equal)) ⊎ ((y < x) × (nat_cmp x y ≡ Greater))
+nat_cmp_cases x y = by (ltb x y) (ltb y x) refl refl
+  where
+    by : (a b : Bool) → ltb x y ≡ a → ltb y x ≡ b
+        → ((x < y) × (nat_cmp x y ≡ Less)) ⊎ ((x ≡ y) × (nat_cmp x y ≡ Equal)) ⊎ ((y < x) × (nat_cmp x y ≡ Greater))
+    by true b p q = inl ((ltb-eq-true_iff x y).0 p, rw p refl)
+    by false true p q = inr (inr ((ltb-eq-true_iff y x).0 q, rw (p, q) refl))
+    by false false p q = inr (inl (omega (ltb_false x y p, ltb_false y x q), rw (p, q) refl))
+
+-- `eqb` of two different numbers.
+pub eqb_false : (x y : ℕ) → (x ≡ y → ⊥) → eqb x y ≡ false
+eqb_false x y ne = by (eqb x y) refl
+  where
+    by : (c : Bool) → eqb x y ≡ c → c ≡ false
+    by true e = absurd (ne ((eqb-eq-true_iff x y).0 e))
+    by false e = refl
+
+pub less_of : (x y : ℕ) → x < y → nat_cmp x y ≡ Less
+less_of x y lt = rw ((ltb-eq-true_iff x y).1 lt) refl
+
+pub greater_of : (x y : ℕ) → y < x → nat_cmp x y ≡ Greater
+greater_of x y gt = by (nat_cmp_cases x y)
+  where
+    by : ((x < y) × (nat_cmp x y ≡ Less)) ⊎ ((x ≡ y) × (nat_cmp x y ≡ Equal)) ⊎ ((y < x) × (nat_cmp x y ≡ Greater))
+        → nat_cmp x y ≡ Greater
+    by (inl lt) = absurd (omega (lt.0, gt))
+    by (inr (inl eq)) = absurd (omega (eq.0, gt))
+    by (inr (inr g)) = g.1
+
+pub nat_is_eq : (x y : ℕ) → is_eq (nat_cmp x y) ≡ eqb x y
+nat_is_eq x y = by (nat_cmp_cases x y)
+  where
+    by : ((x < y) × (nat_cmp x y ≡ Less)) ⊎ ((x ≡ y) × (nat_cmp x y ≡ Equal)) ⊎ ((y < x) × (nat_cmp x y ≡ Greater))
+        → is_eq (nat_cmp x y) ≡ eqb x y
+    by (inl lt) = rw (lt.1, eqb_false x y λ e. omega (e, lt.0)) refl
+    by (inr (inl eq)) = rw (eq.1, eq.0, (eqb-eq-true_iff y y).1 refl) refl
+    by (inr (inr gt)) = rw (gt.1, eqb_false x y λ e. omega (e, gt.0)) refl
+
+-- A test that is the same on both sides.
+pub cond_same : {A : Type 0} (c : Bool) (a : A) → cond c a a ≡ a
+cond_same true a = refl
+cond_same false a = refl
+
+pub cond_twice : {A : Type 0} (c : Bool) (a b d : A) → cond c a (cond c b d) ≡ cond c a d
+cond_twice true a b d = refl
+cond_twice false a b d = refl
+
+mod _ {V : Type 0} where
+  -- What a look-up finds among the entries from key `f` on.
+  pub lookup_not_below : (f t : ℕ) (l : List (ℕ × V))
+      → lookup (nat_cmp t) (not_below (nat_cmp f) l) ≡ cond (ltb t f) none (lookup (nat_cmp t) l)
+  lookup_not_below f t [] = sym (cond_same (ltb t f) none)
+  lookup_not_below f t (k ∷ rest) =
+      by (nat_cmp_cases f k.0) (ltb t f) refl (lookup_not_below f t rest)
+    where
+      by : ((f < k.0) × (nat_cmp f k.0 ≡ Less)) ⊎ ((f ≡ k.0) × (nat_cmp f k.0 ≡ Equal)) ⊎ ((k.0 < f) × (nat_cmp f k.0 ≡ Greater))
+          → (c : Bool)
+          → ltb t f ≡ c
+          → lookup (nat_cmp t) (not_below (nat_cmp f) rest) ≡ cond (ltb t f) none (lookup (nat_cmp t) rest)
+          → lookup (nat_cmp t) (not_below (nat_cmp f) (k ∷ rest)) ≡ cond (ltb t f) none (lookup (nat_cmp t) (k ∷ rest))
+      by (inl fk) true c ih =
+          rw (fk.1, c, less_of t k.0 (omega ((ltb-eq-true_iff t f).0 c, fk.0))) refl
+      by (inl fk) false c ih = rw (fk.1, c) refl
+      by (inr (inl fk)) true c ih =
+          rw (fk.1, c, less_of t k.0 (omega ((ltb-eq-true_iff t f).0 c, fk.0))) refl
+      by (inr (inl fk)) false c ih = rw (fk.1, c) refl
+      by (inr (inr fk)) true c ih =
+          let back : cond (ltb t f) none (lookup (nat_cmp t) rest) ≡ none = rw c refl in
+          rw (fk.1, c) (ih ∙ back)
+      by (inr (inr fk)) false c ih =
+          let back : cond (ltb t f) none (lookup (nat_cmp t) rest) ≡ lookup (nat_cmp t) rest = rw c refl in
+          rw (fk.1, c, greater_of t k.0 (omega (ltb_false t f c, fk.0))) (ih ∙ back)
+
+-- A map changed from one with no entries.
+pub altered_empty : {K V : Type 0} (q : K → Ordering) (a : Option (K × V)) (v : Option V)
+    (l m : List (K × V))
+    → l ≡ []
+    → m ≡ Rattle.std.specs.Collections.BTree.altered q a v l
+    → m ≡ Rattle.std.specs.Collections.BTree.altered q a v []
+altered_empty q a v l m e p = p ∙ ap (Rattle.std.specs.Collections.BTree.altered q a v) e
+
+-- A map with one entry, at key 0, made from an empty one.
+pub only_zero : {V : Type 0} (g : V) (l m : List (ℕ × V))
+    → l ≡ []
+    → m ≡ Rattle.std.specs.Collections.BTree.altered (nat_cmp 0) (some (0, g)) (some g) l
+    → (t : ℕ) → lookup (nat_cmp t) m ≡ cond (eqb t 0) (some g) none
+only_zero g l m e p t =
+    rw (p, e) (by (nat_cmp_cases t 0))
+  where
+    by : ((t < 0) × (nat_cmp t 0 ≡ Less)) ⊎ ((t ≡ 0) × (nat_cmp t 0 ≡ Equal)) ⊎ ((0 < t) × (nat_cmp t 0 ≡ Greater))
+        → lookup (nat_cmp t) ((0, g) ∷ []) ≡ cond (eqb t 0) (some g) none
+    by (inl lt) = absurd (omega lt.0)
+    by (inr (inl eq)) = rw (eq.1, eq.0) refl
+    by (inr (inr gt)) = rw (gt.1, eqb_false t 0 λ z. omega (z, gt.0)) refl
+
+-- A view of a conditional slot.
+pub view_at_cond : (c : Bool) (g : Rattle.votor.types.SlotState)
+    → Rattle.votor.specs.view_at (cond c (some g) none)
+      ≡ cond c (some (Rattle.votor.specs.slot_view g)) none
+view_at_cond true g = refl
+view_at_cond false g = refl

@@ -17,6 +17,12 @@ use wincode::{SchemaRead, SchemaWrite};
 pub struct Hash(pub(super) [u8; 32]);
 
 impl Hash {
+    /// Creates a hash with the given bytes, for tests.
+    #[cfg(test)]
+    pub(crate) const fn from_bytes_for_test(bytes: [u8; 32]) -> Self {
+        Hash(bytes)
+    }
+
     /// Creates a random hash for testing.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn random_for_test() -> Self {

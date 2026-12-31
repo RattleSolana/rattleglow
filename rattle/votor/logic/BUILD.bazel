@@ -1,0 +1,12 @@
+# Copyright (c) Rattleglow contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:antt.bzl", "antt_library")
+
+# The rules a votor's history must follow, which the crate's contracts cite. `just votor-logic`
+# checks the same files with the project file beside them.
+antt_library(
+    name = "logic",
+    project = "bazel-project.json",
+    visibility = ["//:__subpackages__"],
+)

@@ -1,0 +1,28 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `==` on an `Option<u64>` says.
+from RattleGenerated.Prelude use ThisTarget
+mod Options ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.core.contracts use
+    cmp-scalars-impl-PartialEq-for-u64-members, option-Option-impl-PartialEq-members
+from RattleGenerated.Prelude use None, Option, Some
+from std.Bool use true
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.votor.crate.proofs.Maps use nat_is_eq
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use ◌&&◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from votor_logic.FirstRound use and_true
+use std.Option as so
+
+pub opt_eq_some {𝓁} : (o : Option ℕ) (x : ℕ)
+    → (option-Option-impl-PartialEq-members ℕ (cmp-scalars-impl-PartialEq-for-u64-members {𝓁})).eq o (Some x)
+      ≡ true
+    → Rattle.votor.specs.opt o ≡ so.some x
+opt_eq_some None x e = absurd (std.Bool.false≢true e)
+opt_eq_some (Some y) x e =
+    let same : (is_eq (nat_cmp y x) && true) ≡ true = e in
+    let eq : eqb y x ≡ true = sym (nat_is_eq y x) ∙ (and_true _ _ same).0 in
+    ap so.some ((eqb-eq-true_iff y x).0 eq)

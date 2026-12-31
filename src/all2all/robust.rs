@@ -31,6 +31,7 @@ impl<N: Network> RobustAll2All<N> {
         Self { addrs, network }
     }
 
+    /// Handles retransmits of earlier messages, which this implementation does not do yet.
     pub fn handle_retransmits(&self) {}
 }
 
@@ -72,7 +73,7 @@ mod tests {
 
     use super::*;
     use crate::consensus::Vote;
-    use crate::crypto::aggsig;
+    use crate::crypto::relay::RelayPublicKey;
     use crate::crypto::signature::SecretKey;
     use crate::network::simulated::SimulatedNetworkCore;
     use crate::network::{dontcare_sockaddr, localhost_ip_sockaddr};
@@ -94,12 +95,11 @@ mod tests {
                 net_others.push(core.join_unlimited(ValidatorIndex::new(i)).await);
             }
             let sk = SecretKey::new(&mut rand::rng());
-            let voting_sk = aggsig::SecretKey::new(&mut rand::rng());
             validators.push(ValidatorInfo {
                 id: ValidatorIndex::new(i),
                 stake: Stake::new(1),
                 pubkey: sk.to_pk(),
-                voting_pubkey: voting_sk.to_pk(),
+                relay_key: RelayPublicKey::of(&sk),
                 all2all_address: localhost_ip_sockaddr(i.try_into().unwrap()),
                 disseminator_address: dontcare_sockaddr(),
                 repair_requester_address: dontcare_sockaddr(),
@@ -117,8 +117,8 @@ mod tests {
         // run sender and receivers
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
-            let voting_sk = aggsig::SecretKey::new(&mut rand::rng());
-            let vote = Vote::new_skip(Slot::genesis(), &voting_sk, ValidatorIndex::new(0));
+            let signer = crate::test_utils::test_ax_signer(0);
+            let vote = Vote::new_skip(Slot::genesis(), &signer, ValidatorIndex::new(0)).unwrap();
             let msg = ConsensusMessage::Vote(vote);
             all2all_sender.broadcast(&msg).await.unwrap();
             while let Ok(Ok(_)) =

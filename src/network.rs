@@ -38,8 +38,8 @@ pub use self::simulated::SimulatedNetwork;
 pub use self::udp::UdpNetwork;
 use crate::Transaction;
 use crate::consensus::ConsensusMessage;
+use crate::disseminator::DisseminatorPacket;
 use crate::repair::{RepairRequest, RepairResponse};
-use crate::shredder::Shred;
 
 /// Maximum payload size of a UDP packet.
 pub const MTU_BYTES: usize = 1500;
@@ -57,6 +57,10 @@ pub type NetworkMessageConfig = Configuration<true, MTU_BYTES>;
 /// so unlike a plain [`wincode::deserialize`], this:
 /// - caps preallocation at [`MTU_BYTES`] (wincode defaults to 4 MiB), and
 /// - requires the bytes to be fully consumed, rejecting trailing garbage.
+///
+/// # Errors
+///
+/// Returns an error if the bytes do not encode exactly one `T`.
 pub fn deserialize<'de, T>(bytes: &'de [u8]) -> ReadResult<T>
 where
     T: SchemaRead<'de, NetworkMessageConfig, Dst = T>,
@@ -66,7 +70,9 @@ where
 
 /// Abstraction of a network interface for sending and receiving messages.
 pub trait Network: Send + Sync {
+    /// Type of the messages this network sends.
     type Send;
+    /// Type of the messages this network receives.
     type Recv;
 
     /// Sends the `message` to `addr`.
@@ -107,9 +113,15 @@ pub trait Network: Send + Sync {
     fn receive(&self) -> impl Future<Output = io::Result<Self::Recv>> + Send;
 }
 
-/// A marker trait that constrains [`Network`] to send and receive [`Shred`]
-pub trait ShredNetwork: Network<Recv = Shred, Send = Shred> {}
-impl<N> ShredNetwork for N where N: Network<Recv = Shred, Send = Shred> {}
+/// A marker trait that constrains [`Network`] to send and receive [`DisseminatorPacket`]s.
+pub trait DisseminatorNetwork:
+    Network<Recv = DisseminatorPacket, Send = DisseminatorPacket>
+{
+}
+impl<N> DisseminatorNetwork for N where
+    N: Network<Recv = DisseminatorPacket, Send = DisseminatorPacket>
+{
+}
 
 /// A marker trait that constrains [`Network`] to receive [`Transaction`]
 pub trait TransactionNetwork: Network<Recv = Transaction> {}

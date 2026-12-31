@@ -1,11 +1,16 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use alpenglow::{create_test_nodes, logging};
+//! Runs a local cluster of six nodes on localhost until Ctrl-C.
+//!
+//! The nodes hold each other's Ax public keys only for the first [`LOCAL_AX_SLOTS`]
+//! slots, so the cluster stops finalizing after that many slots.
+
+use alpenglow::{LOCAL_AX_SLOTS, create_test_nodes, logging};
 use anyhow::Result;
 use clap::Parser;
 use fastrace::prelude::*;
-use log::warn;
+use log::{info, warn};
 
 /// Local Alpenglow cluster for testing and development.
 #[derive(Debug, Parser)]
@@ -28,6 +33,7 @@ async fn main() -> Result<()> {
 
         // spawn local cluster
         let nodes = create_test_nodes(6);
+        info!("local cluster holds Ax keys for {LOCAL_AX_SLOTS} slots and stops after them");
         let mut node_tasks = Vec::new();
         let mut cancel_tokens = Vec::new();
         for (i, node) in nodes.into_iter().enumerate() {

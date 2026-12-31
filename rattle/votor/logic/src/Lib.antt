@@ -1,0 +1,15 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Votor's decisions must satisfy, independent of the Rattle code: the history of what
+-- it received and cast, and which votes that history allows.
+pub mod History
+-- Lemma 22 for one votor: its first-round vote in each slot.
+pub mod FirstRound
+-- Lemma 24 for one votor: no finalization and fallback vote in one slot.
+pub mod Final
+-- Definition 16 for one votor: fallback votes only after SafeToNotar or SafeToSkip.
+pub mod Fallbacks
+-- Algorithm 2, line 11, and Definition 15 for one votor: the parent of each notarized block.
+pub mod Parents
+pub mod State

@@ -1,6 +1,8 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Full validator node: consensus together with an execution engine.
+
 use crate::execution::ExecutionEngine;
 use crate::network::Network;
 use crate::{All2All, Alpenglow, Disseminator, Transaction};

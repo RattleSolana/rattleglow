@@ -1,0 +1,165 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Algorithm 2, line 11, and Definition 15 for one votor: each signed notarization in a valid
+-- history is of a block that arrived with a parent that `parent_ok` allows. In a window's
+-- first slot, that is a parent for which ParentReady arrived; in a later slot, a parent in
+-- the slot before that is the genesis block or one the history voted to notarize. This is
+-- the votor's part of `notar_after_parent_ready` and `notar_in_window` in `Run`. What
+-- ParentReady means, in certs, is the pool's part, and stays a hypothesis.
+from Prim.Native.Nat use suc, ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌≡◌
+from votor_logic.Final use or_true_right
+from votor_logic.FirstRound use allowed_head, and_true, or_true_left, valid_rest
+from votor_logic.History use
+    History, Step, allowed, any, approve, block, block_is, block_ok, cast, final, first_slot, notar,
+    notar_fallback, notar_is, parent_ok, parent_ready_is, received, received_is, signed_is, skip,
+    skip_fallback, valid
+
+-- Either side of a true `||` may be the true one.
+pub or_cases : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or_cases true b e = inl refl
+or_cases false b e = inr e
+
+-- `cond` keeps truth when both branches do.
+cond_mono : (c a a' b b' : Bool)
+    → (a ≡ true → a' ≡ true)
+    → (b ≡ true → b' ≡ true)
+    → cond c a b ≡ true
+    → cond c a' b' ≡ true
+cond_mono true a a' b b' f g e = f e
+cond_mono false a a' b b' f g e = g e
+
+-- The branch that `cond` took is true.
+cond_true : (c a b : Bool) → c ≡ true → cond c a b ≡ true → a ≡ true
+cond_true true a b q e = e
+cond_true false a b q e = absurd (false≢true q)
+
+cond_false : (c a b : Bool) → c ≡ false → cond c a b ≡ true → b ≡ true
+cond_false true a b q e = absurd (false≢true (sym q))
+cond_false false a b q e = e
+
+-- `a && (g || n)` keeps truth when `n` grows.
+and_or_mono :
+    (a g n m : Bool) → (n ≡ true → m ≡ true) → (a && (g || n)) ≡ true → (a && (g || m)) ≡ true
+and_or_mono true true n m f e = refl
+and_or_mono true false n m f e = f e
+and_or_mono false g n m f e = absurd (false≢true e)
+
+-- A parent that a history allows, a longer one allows too.
+pub parent_ok_mono : (x : Step) (h : History) (s ps pb : ℕ)
+    → parent_ok h s ps pb ≡ true
+    → parent_ok (x ∷ h) s ps pb ≡ true
+unfolding parent_ok any
+parent_ok_mono x h s ps pb e =
+    cond_mono (first_slot s) _ _ _ _ (or_true_right _ _)
+      (and_or_mono (eqb (suc ps) s) (eqb ps 0 && eqb pb 0) _ _ (or_true_right _ _)) e
+
+-- A step that received block `b` of `s` with a parent that `g` allows names that parent.
+block_head : (g : History) (x : Step) (s b : ℕ)
+    → received_is (block_ok g s b) x ≡ true
+    → (ps pb : ℕ) × (received_is (block_is s b ps pb) x ≡ true) × (parent_ok g s ps pb ≡ true)
+unfolding received_is block_ok block_is
+block_head g (cast i signed) s b e = absurd (false≢true e)
+block_head g (received (block s' b' ps pb)) s b e =
+    let q = and_true (eqb s s' && eqb b b') (parent_ok g s ps pb) e in
+    let r = and_true (eqb s s') (eqb b b') q.0 in
+    (ps, pb, rw (r.0, r.1, (eqb-eq-true_iff ps ps).1 refl, (eqb-eq-true_iff pb pb).1 refl) refl,
+      q.1)
+block_head g (received ev) s b e = absurd (false≢true e)
+
+-- What `notar_parent` gives: the block arrived with a parent that the history allows.
+abbrev pub HasParent : History → ℕ → ℕ → Type 0
+HasParent h s b =
+    (ps pb : ℕ) × (any (received_is (block_is s b ps pb)) h ≡ true) × (parent_ok h s ps pb ≡ true)
+
+-- A longer history keeps a parent.
+has_parent_mono : (x : Step) (h : History) (s b : ℕ) → HasParent h s b → HasParent (x ∷ h) s b
+unfolding any
+has_parent_mono x h s b w = (w.0, w.1, or_true_right _ _ w.2, parent_ok_mono x h s w.0 w.1 w.3)
+
+-- A history that holds block `b` of `s` with a parent that `g` allows names that parent.
+block_witness : (g h : History) (s b : ℕ)
+    → any (received_is (block_ok g s b)) h ≡ true
+    → (ps pb : ℕ) × (any (received_is (block_is s b ps pb)) h ≡ true) × (parent_ok g s ps pb ≡ true)
+unfolding any
+block_witness g [] s b e = absurd (false≢true e)
+block_witness g (x ∷ h) s b e = block_split g x h s b _ refl (block_witness g h s b) e
+  where
+    block_split : (g : History) (x : Step) (h : History) (s b : ℕ) (c : Bool)
+        → any (received_is (block_ok g s b)) h ≡ c
+        → (any (received_is (block_ok g s b)) h ≡ true
+            → (ps pb : ℕ) × (any (received_is (block_is s b ps pb)) h ≡ true)
+              × (parent_ok g s ps pb ≡ true))
+        → (received_is (block_ok g s b) x || any (received_is (block_ok g s b)) h) ≡ true
+        → (ps pb : ℕ) × ((received_is (block_is s b ps pb) x
+              || any (received_is (block_is s b ps pb)) h)
+            ≡ true)
+          × (parent_ok g s ps pb ≡ true)
+    block_split g x h s b true q ih e = let w = ih q in (w.0, w.1, or_true_right _ _ w.2, w.3)
+    block_split g x h s b false q ih e =
+        let w = block_head g x s b (or_true_left _ _ e q) in (w.0, w.1, rw w.2 refl, w.3)
+
+-- The newest step of a valid history, a signed notarization of `b` in `s`, has a parent.
+notar_head : (x : Step) (h : History) (s b : ℕ)
+    → signed_is (notar_is s b) x ≡ true
+    → valid (x ∷ h) ≡ true
+    → HasParent (x ∷ h) s b
+unfolding signed_is notar_is allowed
+notar_head (received ev) h s b e v = absurd (false≢true e)
+notar_head (cast i false) h s b e v = absurd (false≢true e)
+notar_head (cast (notar s' b') true) h s b e v =
+    let q = and_true (eqb s s') (eqb b b') e in
+    let blocks : any (received_is (block_ok h s b)) h ≡ true =
+      rw ((eqb-eq-true_iff s s').0 q.0, (eqb-eq-true_iff b b').0 q.1)
+        (and_true _ _ (allowed_head (notar s' b') h v)).1 in
+    has_parent_mono _ h s b (block_witness h h s b blocks)
+notar_head (cast (skip s') true) h s b e v = absurd (false≢true e)
+notar_head (cast (final s') true) h s b e v = absurd (false≢true e)
+notar_head (cast (notar_fallback s' b') true) h s b e v = absurd (false≢true e)
+notar_head (cast (skip_fallback s') true) h s b e v = absurd (false≢true e)
+notar_head (cast (approve s') true) h s b e v = absurd (false≢true e)
+
+notar_split : (x : Step) (h : History) (s b : ℕ) (c : Bool)
+    → any (signed_is (notar_is s b)) h ≡ c
+    → (any (signed_is (notar_is s b)) h ≡ true → HasParent h s b)
+    → valid (x ∷ h) ≡ true
+    → (signed_is (notar_is s b) x || any (signed_is (notar_is s b)) h) ≡ true
+    → HasParent (x ∷ h) s b
+notar_split x h s b true q ih v e = has_parent_mono x h s b (ih q)
+notar_split x h s b false q ih v e = notar_head x h s b (or_true_left _ _ e q) v
+
+-- Algorithm 2, line 11: every signed notarization in a valid history is of a block that
+-- arrived with a parent that the history allows.
+pub notar_parent : (h : History) (s b : ℕ)
+    → valid h ≡ true
+    → any (signed_is (notar_is s b)) h ≡ true
+    → HasParent h s b
+unfolding any
+notar_parent [] s b v e = absurd (false≢true e)
+notar_parent (x ∷ h) s b v e =
+    notar_split x h s b _ refl (notar_parent h s b (valid_rest x h v)) v e
+
+-- Definition 15, `notar_after_parent_ready`: in a window's first slot, an allowed parent is
+-- one for which ParentReady arrived.
+pub parent_ok_first : (h : History) (s ps pb : ℕ)
+    → parent_ok h s ps pb ≡ true
+    → first_slot s ≡ true
+    → any (received_is (parent_ready_is s ps pb)) h ≡ true
+unfolding parent_ok
+parent_ok_first h s ps pb e f = cond_true _ _ _ f e
+
+-- `notar_in_window`: in a later slot, an allowed parent is in the slot before, and is the
+-- genesis block or a block the history voted to notarize.
+pub parent_ok_later : (h : History) (s ps pb : ℕ)
+    → parent_ok h s ps pb ≡ true
+    → first_slot s ≡ false
+    → (suc ps ≡ s) × (((eqb ps 0 && eqb pb 0) ≡ true) ⊎ (any (signed_is (notar_is ps pb)) h ≡ true))
+unfolding parent_ok
+parent_ok_later h s ps pb e f =
+    let q = and_true _ _ (cond_false _ _ _ f e) in
+    ((eqb-eq-true_iff (suc ps) s).0 q.0, or_cases _ _ q.1)

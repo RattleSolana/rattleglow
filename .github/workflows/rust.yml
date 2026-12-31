@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 # Always-on core suite. Optional checks live in their own workflow files
-# (coverage.yml, fuzz.yml, sanitizers.yml, security-audit.yml, scorecard.yml,
-# pr-title.yml) so a check can be disabled by deleting a single file.
+# (fuzz.yml, sanitizers.yml, security-audit.yml, scorecard.yml) so a check can be
+# disabled by deleting a single file.
 jobs:
   # Cheap checks grouped onto one runner so they share a single boot + checkout.
   # Reports failure only after each step ran (`if: ${{ !cancelled() }}`).
@@ -40,10 +40,10 @@ jobs:
 
       - name: Check spelling
         if: ${{ !cancelled() }}
-        uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
 
       # Mirrors `just license`:
-      # every .rs/.py source file must start with the copyright/license header.
+      # every .rs/.py/.antt source file must start with the copyright/license header.
       - name: Check license headers
         if: ${{ !cancelled() }}
         run: |
@@ -52,17 +52,20 @@ jobs:
           while IFS= read -r f; do
             case "$f" in
               *.py) c='#' ;;
+              *.antt) c='--' ;;
               *)    c='//' ;;
             esac
             line1="" line2=""
             { IFS= read -r line1; IFS= read -r line2; } < "$f" || true
-            if [ "$line1" != "$c Copyright (c) Anza Technology, Inc." ] \
+            # Files from upstream keep Anza's line; files new in Rattleglow carry their own.
+            if { [ "$line1" != "$c Copyright (c) Anza Technology, Inc." ] \
+                  && [ "$line1" != "$c Copyright (c) Rattleglow contributors" ]; } \
               || [ "$line2" != "$c SPDX-License-Identifier: Apache-2.0" ]; then
               echo "missing/malformed license header: $f" >&2
               fail=1
             fi
-          done < <(git ls-files -- '*.rs' '*.py')
-          [ "$fail" -eq 0 ] || { echo "Headers must match src/lib.rs." >&2; exit 1; }
+          done < <(git ls-files -- '*.rs' '*.py' '*.antt')
+          [ "$fail" -eq 0 ] || { echo "Headers must be a Copyright line (upstream files: Anza Technology, Inc.; new files: Rattleglow contributors) and an SPDX-License-Identifier line." >&2; exit 1; }
 
       # Lints these workflow files for syntax errors, bad expressions, and (via
       # the runner's preinstalled shellcheck) issues in `run:` scripts. Pinned
@@ -106,13 +109,15 @@ jobs:
           cargo test --doc --all-features --locked
           cargo nextest run --all-features --release --locked \
             --test smoke_tests --run-ignored=all
-          cargo nextest run --release --jobs=1 --run-ignored=only --locked \
+          cargo nextest run --all-features --release --jobs=1 --run-ignored=only --locked \
             network::simulated::core::tests::asymmetric \
             network::simulated::core::tests::symmetric \
             network::simulated::token_bucket::tests::extreme_rate \
             max_crashes \
             repair::tests::repair_large_block \
-            three_nodes_crash
+            three_nodes_crash \
+            one_byzantine_validator \
+            two_byzantine_validators
         env:
           RUST_BACKTRACE: "1"
 

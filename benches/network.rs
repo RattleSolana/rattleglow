@@ -1,14 +1,15 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Benchmarks of serializing and deserializing network messages.
+
 #![expect(clippy::unwrap_used, reason = "benchmarks panic on setup failure")]
 
 use alpenglow::ValidatorIndex;
-use alpenglow::consensus::{Cert, ConsensusMessage, NotarCert, NotarVote, Vote};
+use alpenglow::consensus::{Approval, ApprovalKind, ConsensusMessage, Vote};
 use alpenglow::crypto::merkle::GENESIS_BLOCK_HASH;
-use alpenglow::crypto::{aggsig, signature};
 use alpenglow::shredder::{MAX_DATA_PER_SLICE, RegularShredder, Shred, Shredder};
-use alpenglow::test_utils::generate_validators;
+use alpenglow::test_utils::test_ax_signer;
 use alpenglow::types::Slot;
 use alpenglow::types::slice::create_slice_with_invalid_txs;
 use divan::counter::{BytesCount, ItemsCount};
@@ -19,10 +20,9 @@ fn main() {
 }
 
 fn generate_vote() -> Vote {
-    let mut rng = rand::rng();
     let hash = GENESIS_BLOCK_HASH;
-    let sk = aggsig::SecretKey::new(&mut rng);
-    Vote::new_notar(Slot::new(0), hash, &sk, ValidatorIndex::new(0))
+    let sk = test_ax_signer(0);
+    Vote::new_notar(Slot::new(0), hash, &sk, ValidatorIndex::new(0)).unwrap()
 }
 
 #[divan::bench]
@@ -46,40 +46,26 @@ fn deserialize_vote(bencher: divan::Bencher) {
         });
 }
 
-fn generate_cert() -> Cert {
-    let (sks, epoch_info) = generate_validators(100);
-
-    let hash = GENESIS_BLOCK_HASH;
-    let votes = sks
-        .iter()
-        .enumerate()
-        .map(|(v, sk)| {
-            NotarVote::new(
-                Slot::new(0),
-                hash.clone(),
-                sk,
-                ValidatorIndex::new(v as u64),
-            )
-        })
-        .collect::<Vec<_>>();
-    let notar_cert = NotarCert::try_new(&votes, &epoch_info).unwrap();
-    Cert::Notar(notar_cert)
+fn generate_approval() -> Approval {
+    let kind = ApprovalKind::NotarFallback(GENESIS_BLOCK_HASH);
+    let sk = test_ax_signer(0);
+    Approval::new(Slot::new(0), kind, &sk, ValidatorIndex::new(0)).unwrap()
 }
 
 #[divan::bench]
-fn serialize_cert(bencher: divan::Bencher) {
+fn serialize_approval(bencher: divan::Bencher) {
     bencher
         .counter(ItemsCount::new(1_usize))
-        .with_inputs(|| ConsensusMessage::Cert(generate_cert()))
+        .with_inputs(|| ConsensusMessage::Approval(generate_approval()))
         .bench_values(|msg: ConsensusMessage| wincode::serialize(&msg).unwrap());
 }
 
 #[divan::bench]
-fn deserialize_cert(bencher: divan::Bencher) {
+fn deserialize_approval(bencher: divan::Bencher) {
     bencher
         .counter(ItemsCount::new(1_usize))
         .with_inputs(|| {
-            let msg = ConsensusMessage::Cert(generate_cert());
+            let msg = ConsensusMessage::Approval(generate_approval());
             wincode::serialize(&msg).unwrap()
         })
         .bench_values(|bytes: Vec<u8>| {
@@ -94,10 +80,8 @@ fn serialize_slice(bencher: divan::Bencher) {
         .counter(BytesCount::new(MAX_DATA_PER_SLICE))
         .with_inputs(|| {
             let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
-            let mut rng = rand::rng();
-            let sk = signature::SecretKey::new(&mut rng);
             RegularShredder::default()
-                .shred(&slice, &sk)
+                .shred(&slice)
                 .unwrap()
                 .into_iter()
                 .map(|v| v.into_shred())
@@ -116,11 +100,9 @@ fn serialize_slice_into(bencher: divan::Bencher) {
         .counter(ItemsCount::new(1_usize))
         .counter(BytesCount::new(MAX_DATA_PER_SLICE))
         .with_inputs(|| {
-            let mut rng = rand::rng();
             let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
-            let sk = signature::SecretKey::new(&mut rng);
             let shreds = RegularShredder::default()
-                .shred(&slice, &sk)
+                .shred(&slice)
                 .unwrap()
                 .into_iter()
                 .map(|v| v.into_shred())
@@ -141,10 +123,8 @@ fn deserialize_slice(bencher: divan::Bencher) {
         .counter(ItemsCount::new(1_usize))
         .counter(BytesCount::new(MAX_DATA_PER_SLICE))
         .with_inputs(|| {
-            let mut rng = rand::rng();
             let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
-            let sk = signature::SecretKey::new(&mut rng);
-            let shreds = RegularShredder::default().shred(&slice, &sk).unwrap();
+            let shreds = RegularShredder::default().shred(&slice).unwrap();
             let mut serialized = Vec::new();
             for shred in shreds {
                 let bytes = wincode::serialize(&shred.into_shred()).unwrap();

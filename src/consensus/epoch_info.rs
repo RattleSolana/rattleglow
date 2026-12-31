@@ -1,12 +1,14 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Validator set, stakes, leader schedule and Ax public keys of an epoch.
+
 use std::sync::Arc;
 
 use crate::consensus::{
     QUORUM_THRESHOLD, STRONG_QUORUM_THRESHOLD, WEAK_QUORUM_THRESHOLD, WEAKEST_QUORUM_THRESHOLD,
 };
-use crate::crypto::ax::{AxEpochKeys, AxEpochRoots};
+use crate::crypto::ax::{AxEpochKeys, AxEpochRoots, AxSigner, EpochPublicKeys};
 use crate::types::SLOTS_PER_WINDOW;
 use crate::{Slot, Stake, ValidatorIndex, ValidatorInfo};
 
@@ -20,6 +22,12 @@ pub struct EpochInfo {
     total_stake: Stake,
     /// Roots of the validators' Ax public keys for this epoch, if they committed to any.
     ax_roots: Option<Arc<AxEpochRoots>>,
+    /// Ax public keys of the validators, if they are handed to every node up front.
+    ///
+    /// NOTE: Validators are meant to send their public keys to each other before the
+    /// epoch, which is not implemented yet. Until then, a cluster can hand them to every
+    /// node with its epoch configuration. Each node still checks them against the roots.
+    ax_public_keys: Option<Arc<[Arc<EpochPublicKeys>]>>,
 }
 
 /// Per-validator epoch information, wrapping shared [`EpochInfo`].
@@ -39,8 +47,10 @@ impl EpochInfo {
     ///
     /// # Panics
     ///
-    /// Panics if any validator's `id` does not match its index in the vector.
+    /// Panics if `validators` is empty, if any validator's `id` does not match its index in
+    /// the vector, or if the validators' stakes do not sum to a `u64`.
     pub fn new(validators: Vec<ValidatorInfo>) -> Self {
+        assert!(!validators.is_empty(), "an epoch needs validators");
         for (i, v) in validators.iter().enumerate() {
             assert!(
                 v.id.as_usize() == i,
@@ -48,11 +58,15 @@ impl EpochInfo {
                 v.id
             );
         }
-        let total_stake = validators.iter().map(|v| v.stake).sum();
+        let total_stake = validators
+            .iter()
+            .try_fold(Stake::default(), |total, v| total.checked_add(v.stake))
+            .expect("total stake should fit in u64");
         Self {
             validators,
             total_stake,
             ax_roots: None,
+            ax_public_keys: None,
         }
     }
 
@@ -71,6 +85,58 @@ impl EpochInfo {
         );
         self.ax_roots = Some(Arc::new(ax_roots));
         self
+    }
+
+    /// Adds the validators' Ax public keys, which every node then holds from the start.
+    ///
+    /// Each node checks them against the roots, see [`ValidatorEpochInfo::new`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is not exactly one set of public keys per validator, or if no
+    /// roots were added before, see [`Self::with_ax_roots`].
+    #[must_use]
+    pub fn with_ax_public_keys(mut self, public_keys: Vec<Arc<EpochPublicKeys>>) -> Self {
+        assert!(
+            self.ax_roots.is_some(),
+            "Ax public keys without roots to check them against"
+        );
+        assert!(
+            public_keys.len() == self.validators.len(),
+            "{} sets of Ax public keys for {} validators",
+            public_keys.len(),
+            self.validators.len()
+        );
+        self.ax_public_keys = Some(public_keys.into());
+        self
+    }
+
+    /// Derives the Ax public keys of the given signers, and adds them and their roots.
+    ///
+    /// The signers are those of the validators, in order. The public keys cover the
+    /// `num_slots` slots from genesis on. This suits clusters whose nodes all start from
+    /// one configuration, such as local test clusters.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is not exactly one signer per validator, if the signers are not
+    /// all of one cluster, or if `num_slots` is zero.
+    #[must_use]
+    pub fn with_generated_ax_keys<'a>(
+        self,
+        signers: impl IntoIterator<Item = &'a AxSigner>,
+        num_slots: u64,
+    ) -> Self {
+        let signers: Vec<&AxSigner> = signers.into_iter().collect();
+        let cluster = signers.first().expect("at least one signer").cluster();
+        assert!(signers.iter().all(|signer| signer.cluster() == cluster));
+        let public_keys: Vec<_> = signers
+            .iter()
+            .map(|signer| Arc::new(signer.epoch_public_keys(Slot::genesis(), num_slots)))
+            .collect();
+        let roots = public_keys.iter().map(|keys| keys.root()).collect();
+        let roots = AxEpochRoots::new(cluster, Slot::genesis(), num_slots, roots);
+        self.with_ax_roots(roots).with_ax_public_keys(public_keys)
     }
 
     /// Returns all validators in this epoch.
@@ -93,7 +159,9 @@ impl EpochInfo {
     #[must_use]
     pub fn leader(&self, slot: Slot) -> &ValidatorInfo {
         let window = slot.inner() / SLOTS_PER_WINDOW;
-        let leader_id = window % (self.validators.len() as u64);
+        let leader_id = window
+            .checked_rem(self.validators.len() as u64)
+            .expect("an epoch has validators");
         self.validator(ValidatorIndex::new(leader_id))
     }
 
@@ -141,6 +209,14 @@ impl ValidatorEpochInfo {
             epoch.validators.len()
         );
         let ax_keys = epoch.ax_roots.clone().map(AxEpochKeys::new);
+        if let (Some(keys), Some(public_keys)) = (&ax_keys, &epoch.ax_public_keys) {
+            for (index, validator_keys) in public_keys.iter().enumerate() {
+                let validator = ValidatorIndex::new(index as u64);
+                if let Err(err) = keys.insert(validator, Arc::clone(validator_keys)) {
+                    log::warn!("ignoring Ax public keys of validator {validator}: {err}");
+                }
+            }
+        }
         Self {
             own_id,
             epoch,

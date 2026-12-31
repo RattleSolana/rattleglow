@@ -1,0 +1,70 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `try_skip_window`: a skip vote for each slot of the window that hasn't voted.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Skip ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.votor.crate.needs use
+    impl-VotorCore-try_skip_window-cast-requires-goal, impl-VotorCore-try_skip_window-loop-i-preserved-goal
+from Rattle.votor.crate.proofs.Steps use step_slot
+from Rattle.votor.specs use Excuse, Inv, Kept, at, first_unpruned, view
+from Rattle.votor.types use VotorCore
+from RattleGenerated.Prelude use ◌∷◌
+from std.Bool use false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from votor_logic.History use History, allowed, cast, skip
+from votor_logic.State use allowed_skip, inv_at, misses_other, next_skip, valid_cast
+
+-- A slot from the window's first one on is kept.
+kept_from : (c : VotorCore) (start i s : ℕ) → first_unpruned c ≤ start → s ≡ start + i → Kept c s
+kept_from c start i s le is none = omega
+
+-- A slot that hasn't voted may skip.
+skip_ok : (c : VotorCore) (h : History) (e : Excuse) (s : ℕ)
+    → Inv c h e
+    → Kept c s
+    → (at c s).voted ≡ false
+    → allowed h (skip s) ≡ true
+skip_ok c h e s i k v = allowed_skip h e s (at c s) (inv_at (view c) h e s i k) v
+
+pub impl-VotorCore-try_skip_window-cast-requires {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_skip_window-cast-requires-goal {𝓁}
+impl-VotorCore-try_skip_window-cast-requires generics ghosts known =
+    let inv = known.loop-i.invariant in
+    skip_ok known.loop-i.self (generics.F-Effects.history known.loop-i.fx) ghosts.excused known.s.result inv.0
+      (kept_from known.loop-i.self _ known.loop-i.i known.s.result inv.2 known.s.is)
+      (sym known.has_voted.ensures.value ∙ known.if-not-has_voted.is)
+
+pub impl-VotorCore-try_skip_window-loop-i-preserved {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_skip_window-loop-i-preserved-goal {𝓁}
+impl-VotorCore-try_skip_window-loop-i-preserved generics ghosts known =
+    let inv = known.loop-i.invariant in
+    elim known.if-not-has_voted.branch [
+      inl way ↦
+        let c = known.loop-i.self in
+        let h = generics.F-Effects.history known.loop-i.fx in
+        let s = known.s.result in
+        let kept : Kept c s = kept_from c _ known.loop-i.i s inv.2 known.s.is in
+        let lent = way.state_mut-state.ensures.value in
+        let allowed_now : allowed h (skip s) ≡ true =
+          skip_ok c h ghosts.excused s inv.0 kept (sym known.has_voted.ensures.value ∙ way.if-not-has_voted.is) in
+        let history : generics.F-Effects.history way.borrow-cast.new ≡ cast (skip s) way.cast.result ∷ h =
+          way.cast.ensures.value in
+        let hf : way.borrow-state_mut.new.highest_final_cert_slot ≡ c.highest_final_cert_slot = lent.0 in
+        rw (way.self-is, way.fx-is)
+          (rw history
+            (step_slot c way.borrow-state_mut.new h (cast (skip s) way.cast.result) ghosts.excused ghosts.excused s
+              way.state_mut-state.result inv.0
+              (valid_cast h (skip s) way.cast.result inv.0.valid_history allowed_now) lent kept
+              (λ t q. misses_other (skip s) way.cast.result t q) (λ t q. refl)
+              (rw way.end-state (next_skip h ghosts.excused s way.cast.result _ _ refl refl refl refl (λ ps pb. refl) refl refl))),
+            hf ∙ inv.1, rw hf inv.2)
+    | inr way ↦ rw (way.self-is, way.fx-is) inv
+    ]

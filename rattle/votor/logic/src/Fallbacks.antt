@@ -1,0 +1,97 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Definition 16 for one votor: a valid history casts a notar-fallback vote for a block only
+-- after SafeToNotar for it, and a skip-fallback vote in a slot only after SafeToSkip for it.
+-- This is the votor's part of `safe_to_notar` and `safe_to_skip` in `Run`. What the two
+-- events mean, in stake, is the pool's part, and stays a hypothesis.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from votor_logic.Final use or_true_right
+from votor_logic.FirstRound use allowed_head, and_true, or_true_left, valid_rest
+from votor_logic.History use
+    History, Step, allowed, any, approve, cast, final, notar, notar_fallback, notar_fallback_is,
+    received, received_is, safe_to_notar_is, safe_to_skip_is, signed_is, skip, skip_fallback,
+    skip_fallback_is, valid
+
+-- A valid history whose newest step is a signed notar-fallback vote for `b` in `s` received
+-- SafeToNotar for it before.
+notar_fallback_head : (x : Step) (h : History) (s b : ℕ)
+    → signed_is (notar_fallback_is s b) x ≡ true
+    → valid (x ∷ h) ≡ true
+    → any (received_is (safe_to_notar_is s b)) h ≡ true
+unfolding signed_is notar_fallback_is allowed
+notar_fallback_head (received ev) h s b e v = absurd (false≢true e)
+notar_fallback_head (cast i false) h s b e v = absurd (false≢true e)
+notar_fallback_head (cast (notar_fallback s' b') true) h s b e v =
+    let q = and_true _ _ e in
+    rw ((eqb-eq-true_iff s s').0 q.0, (eqb-eq-true_iff b b').0 q.1)
+      (and_true _ _ (allowed_head (notar_fallback s' b') h v)).0
+notar_fallback_head (cast (notar s' b') true) h s b e v = absurd (false≢true e)
+notar_fallback_head (cast (skip s') true) h s b e v = absurd (false≢true e)
+notar_fallback_head (cast (final s') true) h s b e v = absurd (false≢true e)
+notar_fallback_head (cast (skip_fallback s') true) h s b e v = absurd (false≢true e)
+notar_fallback_head (cast (approve s') true) h s b e v = absurd (false≢true e)
+
+notar_fallback_split : (x : Step) (h : History) (s b : ℕ) (c : Bool)
+    → any (signed_is (notar_fallback_is s b)) h ≡ c
+    → (any (signed_is (notar_fallback_is s b)) h ≡ true
+        → any (received_is (safe_to_notar_is s b)) h ≡ true)
+    → valid (x ∷ h) ≡ true
+    → (signed_is (notar_fallback_is s b) x || any (signed_is (notar_fallback_is s b)) h) ≡ true
+    → (received_is (safe_to_notar_is s b) x || any (received_is (safe_to_notar_is s b)) h) ≡ true
+notar_fallback_split x h s b true q ih v e = or_true_right _ _ (ih q)
+notar_fallback_split x h s b false q ih v e =
+    or_true_right _ _ (notar_fallback_head x h s b (or_true_left _ _ e q) v)
+
+-- Definition 16, `safe_to_notar`: a signed notar-fallback vote for `b` in `s` comes after
+-- SafeToNotar for it.
+pub notar_fallback_safe : (h : History) (s b : ℕ)
+    → valid h ≡ true
+    → any (signed_is (notar_fallback_is s b)) h ≡ true
+    → any (received_is (safe_to_notar_is s b)) h ≡ true
+unfolding any
+notar_fallback_safe [] s b v e = absurd (false≢true e)
+notar_fallback_safe (x ∷ h) s b v e =
+    notar_fallback_split x h s b _ refl (notar_fallback_safe h s b (valid_rest x h v)) v e
+
+-- As `notar_fallback_head`, for skip-fallback votes and SafeToSkip.
+skip_fallback_head : (x : Step) (h : History) (s : ℕ)
+    → signed_is (skip_fallback_is s) x ≡ true
+    → valid (x ∷ h) ≡ true
+    → any (received_is (safe_to_skip_is s)) h ≡ true
+unfolding signed_is skip_fallback_is allowed
+skip_fallback_head (received ev) h s e v = absurd (false≢true e)
+skip_fallback_head (cast i false) h s e v = absurd (false≢true e)
+skip_fallback_head (cast (skip_fallback s') true) h s e v =
+    rw ((eqb-eq-true_iff s s').0 e) (and_true _ _ (allowed_head (skip_fallback s') h v)).0
+skip_fallback_head (cast (notar s' b') true) h s e v = absurd (false≢true e)
+skip_fallback_head (cast (skip s') true) h s e v = absurd (false≢true e)
+skip_fallback_head (cast (final s') true) h s e v = absurd (false≢true e)
+skip_fallback_head (cast (notar_fallback s' b') true) h s e v = absurd (false≢true e)
+skip_fallback_head (cast (approve s') true) h s e v = absurd (false≢true e)
+
+skip_fallback_split : (x : Step) (h : History) (s : ℕ) (c : Bool)
+    → any (signed_is (skip_fallback_is s)) h ≡ c
+    → (any (signed_is (skip_fallback_is s)) h ≡ true
+        → any (received_is (safe_to_skip_is s)) h ≡ true)
+    → valid (x ∷ h) ≡ true
+    → (signed_is (skip_fallback_is s) x || any (signed_is (skip_fallback_is s)) h) ≡ true
+    → (received_is (safe_to_skip_is s) x || any (received_is (safe_to_skip_is s)) h) ≡ true
+skip_fallback_split x h s true q ih v e = or_true_right _ _ (ih q)
+skip_fallback_split x h s false q ih v e =
+    or_true_right _ _ (skip_fallback_head x h s (or_true_left _ _ e q) v)
+
+-- Definition 16, `safe_to_skip`: a signed skip-fallback vote in `s` comes after SafeToSkip
+-- for it.
+pub skip_fallback_safe : (h : History) (s : ℕ)
+    → valid h ≡ true
+    → any (signed_is (skip_fallback_is s)) h ≡ true
+    → any (received_is (safe_to_skip_is s)) h ≡ true
+unfolding any
+skip_fallback_safe [] s v e = absurd (false≢true e)
+skip_fallback_safe (x ∷ h) s v e =
+    skip_fallback_split x h s _ refl (skip_fallback_safe h s (valid_rest x h v)) v e

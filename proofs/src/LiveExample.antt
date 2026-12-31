@@ -1,0 +1,227 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An execution with a byzantine validator that meets every hypothesis of `Live`, so the
+-- liveness theorems are not true merely because their hypotheses can't hold together, nor only
+-- in executions where every validator is correct. Alice (stake 3) and Bob (stake 4) are correct:
+-- in each slot `s` they vote to notarize block `s`, built on block `s - 1`, and record its
+-- notarization, notar-fallback and fast-finalization certs. Mallory (stake 1, below 20% of the
+-- total 8) is byzantine: she votes to skip every slot, and signs every statement besides, a
+-- notarization and a skip in one slot included. Her skips don't make SafeToSkip hold, so the
+-- correct validators cast no fallback votes, and window 1 is ready through a strong
+-- notar-fallback cert of block 3.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from quantumglow.Certs use Assumption1, Execution
+from quantumglow.Liveness use
+    Live, ParentReady, approvable, every_timeout, first_parent_ready, notarized_same, notarizes_self
+from quantumglow.Safety use
+    Cert, Node, Statement, Vote, abstains, against, cert_vote, cert_θ, fallback_cert, is_notar,
+    is_skip, notar, notar_cert, notar_fallback, notar_or_fallback, notarizes, skip, skip_cert,
+    skip_fallback, skip_or_fallback, skips
+from quantumglow.Stake use In, here, stake_of, there, total
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A correct validator's signatures: notarization votes, and nothing else.
+unfoldable honest_signs : Statement → Bool
+honest_signs (notar b) = true
+honest_signs (notar_fallback b) = false
+honest_signs (notar_or_fallback b) = true
+honest_signs (skip s) = false
+honest_signs (skip_fallback s) = false
+honest_signs (skip_or_fallback s) = false
+honest_signs (quantumglow.Safety.final s) = false
+
+pub alice : Node
+alice = record { stake = 3; correct = true; signed = honest_signs }
+
+pub bob : Node
+bob = record { stake = 4; correct = true; signed = honest_signs }
+
+pub mallory : Node
+mallory = record { stake = 1; correct = false; signed = λ st. true }
+
+-- Correct validators sign as `honest_signs`.
+correct_signs : (u : Node) (st : Statement)
+    → In u [ alice, bob, mallory ]
+    → u.correct ≡ true
+    → u.signed st ≡ honest_signs st
+unfolding alice bob mallory
+correct_signs u st here c = refl
+correct_signs u st (there here) c = refl
+correct_signs u st (there (there here)) c = absurd (std.Bool.false≢true c)
+correct_signs u st (there (there (there i))) c = elim i [ ]
+
+-- Every validator signs a notarization vote or its fallback as one of the two, and a skip vote
+-- or its fallback likewise.
+either_notar_of : (u : Node) (b : ℕ)
+    → In u [ alice, bob, mallory ]
+    → u.signed (notar_or_fallback b) ≡ (u.signed (notar b) || u.signed (notar_fallback b))
+unfolding alice bob mallory honest_signs
+either_notar_of u b here = refl
+either_notar_of u b (there here) = refl
+either_notar_of u b (there (there here)) = refl
+either_notar_of u b (there (there (there i))) = elim i [ ]
+
+either_skip_of : (u : Node) (s : ℕ)
+    → In u [ alice, bob, mallory ]
+    → u.signed (skip_or_fallback s) ≡ (u.signed (skip s) || u.signed (skip_fallback s))
+unfolding alice bob mallory honest_signs
+either_skip_of u s here = refl
+either_skip_of u s (there here) = refl
+either_skip_of u s (there (there here)) = refl
+either_skip_of u s (there (there (there i))) = elim i [ ]
+
+-- First-round votes: correct validators notarize the slot's block, Mallory skips.
+unfoldable live_first : Node → ℕ → Vote
+live_first u s = cond u.correct (notarizes s) skips
+
+correct_first : (u : Node) (s : ℕ) → u.correct ≡ true → live_first u s ≡ notarizes s
+unfolding live_first
+correct_first u s c = subst (λ y. cond y (notarizes s) skips ≡ notarizes s) (sym c) refl
+
+-- A vote that has been cast.
+cast : Vote → Bool
+cast abstains = false
+cast skips = true
+cast (notarizes x) = true
+
+-- The certs recorded, at time 0: notarization, notar-fallback and fast-finalization certs.
+unfoldable notarized_kind : Cert → Bool
+notarized_kind (notar_cert b) = true
+notarized_kind (fallback_cert b) = true
+notarized_kind (skip_cert s) = false
+notarized_kind (quantumglow.Safety.final_cert s) = false
+notarized_kind (quantumglow.Safety.fast_cert b) = true
+
+unfoldable live_recorded : Cert → Option ℕ
+live_recorded c = cond (notarized_kind c) (some 0) none
+
+-- What is recorded is of a notarized kind.
+recorded_kind : (c : Cert) (t : ℕ) → live_recorded c ≡ some t → notarized_kind c ≡ true
+unfolding live_recorded
+recorded_kind c t e = go (notarized_kind c) refl
+  where
+    go : (y : Bool) → notarized_kind c ≡ y → notarized_kind c ≡ true
+    go true q = q
+    go false q = absurd (std.Option.none-ne-some t (sym (ap (λ y. cond y (some 0) none) q) ∙ e))
+
+-- The votes of a cert of a notarized kind are signed by all validators.
+all_vote : (c : Cert)
+    → notarized_kind c ≡ true
+    → cert_θ c * total [ alice, bob, mallory ]
+      ≤ 100 * stake_of (λ v. v.signed (cert_vote c)) [ alice, bob, mallory ]
+unfolding notarized_kind stake_of total alice bob mallory honest_signs
+all_vote (notar_cert b) k = omega
+all_vote (fallback_cert b) k = omega
+all_vote (skip_cert s) k = absurd (std.Bool.false≢true k)
+all_vote (quantumglow.Safety.final_cert s) k = absurd (std.Bool.false≢true k)
+all_vote (quantumglow.Safety.fast_cert b) k = omega
+
+live_exec : Cert → Execution [ alice, bob, mallory ]
+live_exec c = record {
+  θ = cert_θ c;
+  vote = cert_vote c;
+  approval = cert_vote c;
+  recorded = λ v. live_recorded c;
+  approved_before = λ v t u. false;
+  records_on = λ v t m cv r. inl (all_vote c (recorded_kind c t r));
+  approves_after = λ v t u m cu e. absurd (std.Bool.false≢true e);
+}
+
+-- Correct validators cast no skip-or-fallback or finalization votes, so only certs of a
+-- notarized kind have votes from correct validators.
+correct_votes : (c : Cert)
+    → cert_θ c * total [ alice, bob, mallory ]
+      ≤ 100 * stake_of (λ w. w.signed (cert_vote c) && w.correct) [ alice, bob, mallory ]
+    → (t : ℕ) × (live_recorded c ≡ some t)
+unfolding live_recorded notarized_kind stake_of total alice bob mallory honest_signs
+correct_votes (notar_cert b) v = (0, refl)
+correct_votes (fallback_cert b) v = (0, refl)
+correct_votes (skip_cert s) v = absurd (omega v)
+correct_votes (quantumglow.Safety.final_cert s) v = absurd (omega v)
+correct_votes (quantumglow.Safety.fast_cert b) v = (0, refl)
+
+-- Only approvable certs gather approvals, so only they become strong.
+strong_approvable : (c : Cert)
+    → 60 * total [ alice, bob, mallory ]
+      ≤ 100 * stake_of (λ w. approvable c && w.correct) [ alice, bob, mallory ]
+    → approvable c ≡ true
+unfolding approvable stake_of total alice bob mallory
+strong_approvable (notar_cert b) h = refl
+strong_approvable (fallback_cert b) h = refl
+strong_approvable (skip_cert s) h = refl
+strong_approvable (quantumglow.Safety.final_cert s) h = absurd (omega h)
+strong_approvable (quantumglow.Safety.fast_cert b) h = absurd (omega h)
+
+-- In slot `s`, only Mallory's vote is against block `s`: 1 of 8, short of SafeToSkip's 40%.
+against_stake : (s : ℕ) → stake_of (λ w. against s (live_first w s)) [ alice, bob, mallory ] ≡ 1
+unfolding stake_of live_first alice bob mallory
+against_stake s =
+    subst (λ y. cond (not y) 3 0 + (cond (not y) 4 0 + (1 + 0)) ≡ 1) (sym (notarizes_self s)) refl
+
+-- The validators hold 8 in all.
+total_eight : total [ alice, bob, mallory ] ≡ 8
+unfolding total alice bob mallory
+total_eight = refl
+
+pub live : Live [ alice, bob, mallory ]
+unfolding approvable live_exec honest_signs cast
+live = record {
+  slot = λ b. b;
+  parent = λ b. b - 1;
+  genesis = 0;
+  genesis_slot = refl;
+  exec = live_exec;
+  exec_θ = λ c. refl;
+  exec_vote = λ c. refl;
+  either_notar = either_notar_of;
+  either_skip = either_skip_of;
+  first = live_first;
+  notar_signed = λ u b m c.
+      correct_signs u (notar b) m c
+      ∙ sym (ap (is_notar b) (correct_first u b c) ∙ notarizes_self b);
+  skip_signed = λ u s m c. correct_signs u (skip s) m c ∙ sym (ap is_skip (correct_first u s c));
+  first_in_slot = λ u s b m c e. sym (notarized_same s b (sym (correct_first u s c) ∙ e));
+  view = λ v s u. live_first u s;
+  view_complete = λ v u s mv cv mu cu. refl;
+  timeout = λ u s. true;
+  its_over = λ u s. false;
+  approves = λ u c. approvable c;
+  strong = λ u c. approvable c;
+  timeouts_set = λ u k s b m c x y z i. refl;
+  genesis_timeouts = λ u s m c i. refl;
+  votes_on_timeout = λ u s m c t e. std.Bool.true≢false (ap cast (sym (correct_first u s c) ∙ e));
+  its_over_notarized = λ u s m c e. absurd (std.Bool.false≢true e);
+  skip_fallback_on = λ u s x m c e safe io. absurd (omega (safe s, against_stake s, total_eight));
+  notar_fallback_on = λ u b m c va vb safe pc io. absurd (vb (correct_first u b c));
+  notar_in_window = λ u b m c e nf. (omega (nf 0), inl (correct_signs u (notar (b - 1)) m c));
+  records_weak = λ u c m cu v. correct_votes c v;
+  approves_recorded = λ u c t ap m cu r. ap;
+  records_strong = λ u c m cu h. strong_approvable c h;
+}
+
+-- Mallory holds 1 of 8, below 20% of stake.
+pub live_assumption : Assumption1 [ alice, bob, mallory ]
+unfolding quantumglow.Stake.byzantine total alice bob mallory
+live_assumption = omega
+
+-- Lemma 71 applies: Bob sets the timeout of slot 100.
+pub live_timeouts : live.timeout bob 100 ≡ true
+unfolding bob
+live_timeouts = every_timeout [ alice, bob, mallory ] live live_assumption 100 bob (there here) refl
+
+-- The start of Lemma 71 applies, so all correct validators emit ParentReady for window 1 ...
+pub live_parent_ready : (u : Node)
+    → In u [ alice, bob, mallory ]
+    → u.correct ≡ true
+    → ParentReady [ alice, bob, mallory ] live u 1
+live_parent_ready = first_parent_ready [ alice, bob, mallory ] live live_assumption
+
+-- ... and here it is on a strong notar-fallback cert of block 3, not on the genesis block.
+pub live_ready_on_block : ParentReady [ alice, bob, mallory ] live alice 1
+unfolding live approvable
+live_ready_on_block = (3, inl refl, omega, λ i lo hi. absurd (omega (lo, hi)))

@@ -47,8 +47,9 @@ impl Fraction {
     #[must_use]
     pub const fn is_met(self, value: u64, total: u64) -> bool {
         debug_assert!(total != 0, "is_met called with zero total");
-        (value as u128) * (self.denominator.get() as u128)
-            >= (total as u128) * (self.numerator as u128)
+        // NOTE: Products of two `u64`s cannot overflow a `u128`.
+        (value as u128).saturating_mul(self.denominator.get() as u128)
+            >= (total as u128).saturating_mul(self.numerator as u128)
     }
 
     /// Approximates this fraction as an f64.
@@ -74,8 +75,9 @@ impl PartialOrd for Fraction {
 
 impl Ord for Fraction {
     fn cmp(&self, other: &Self) -> Ordering {
-        let lhs = (self.numerator as u128) * (other.denominator.get() as u128);
-        let rhs = (other.numerator as u128) * (self.denominator.get() as u128);
+        // NOTE: Products of two `u64`s cannot overflow a `u128`.
+        let lhs = (self.numerator as u128).saturating_mul(other.denominator.get() as u128);
+        let rhs = (other.numerator as u128).saturating_mul(self.denominator.get() as u128);
         lhs.cmp(&rhs)
     }
 }

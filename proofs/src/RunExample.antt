@@ -1,0 +1,223 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An execution with a byzantine validator that meets every hypothesis of `Run` and finalizes two
+-- blocks, so `safety` is neither vacuous nor shown only of one validator. Alice (stake 3) and
+-- Bob (stake 4) are correct; Mallory (stake 1, under 20% of the 8) is byzantine and signs every
+-- statement: a notarization and a skip of the same slot, notar-fallback and skip-fallback votes,
+-- and finalizations. All slots are one window; block `n` is in slot `n` with parent `n - 1`, and
+-- block 0 is the genesis block. The correct validators vote to notarize and finalize the block
+-- of every slot from 1 on, and record those certs, from the votes of all 8 stake.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from quantumglow.Certs use Execution
+from quantumglow.Safety use
+    Ancestor, Cert, Finalized, Node, Run, Statement, abstains, cert_vote, cert_θ, fallback_cert,
+    fast_cert, final, final_cert, first_slot, is_notar, is_skip, notar, notar_cert, notar_fallback,
+    notar_or_fallback, notarizes, safety, skip, skip_cert, skip_fallback, skip_or_fallback
+from quantumglow.Stake use In, here, stake_of, there, total
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What a correct validator signs: the notarization and finalization of each slot from 1 on.
+unfoldable pub honest_signs : Statement → Bool
+honest_signs (notar b) = ltb 0 b
+honest_signs (notar_fallback b) = false
+honest_signs (notar_or_fallback b) = ltb 0 b
+honest_signs (skip s) = false
+honest_signs (skip_fallback s) = false
+honest_signs (skip_or_fallback s) = false
+honest_signs (final s) = ltb 0 s
+
+pub alice : Node
+alice = record { stake = 3; correct = true; signed = honest_signs }
+
+pub bob : Node
+bob = record { stake = 4; correct = true; signed = honest_signs }
+
+pub mallory : Node
+mallory = record { stake = 1; correct = false; signed = λ st. true }
+
+abbrev pub trio : std.List.List Node
+trio = [ alice, bob, mallory ]
+
+-- Mallory equivocates: she signed a notarization and a skip of slot 1.
+pub mallory_equivocates : (mallory.signed (notar 1) && mallory.signed (skip 1)) ≡ true
+unfolding mallory
+mallory_equivocates = refl
+
+-- A correct validator of the three signs as `honest_signs`.
+honest : (u : Node) → In u trio → u.correct ≡ true → u.signed ≡ honest_signs
+unfolding alice bob mallory
+honest u here c = refl
+honest u (there here) c = refl
+honest u (there (there here)) c = absurd (std.Bool.false≢true c)
+honest u (there (there (there i))) c = elim i [ ]
+
+-- Each of the three meets `P` if all three do.
+every : (P : Node → Type 0) → P alice → P bob → P mallory → (u : Node) → In u trio → P u
+every P pa pb pm u here = pa
+every P pa pb pm u (there here) = pb
+every P pa pb pm u (there (there here)) = pm
+every P pa pb pm u (there (there (there i))) = elim i [ ]
+
+-- The first-round vote of every node: the block of the slot, from slot 1 on.
+unfoldable pub run_first : Node → ℕ → quantumglow.Safety.Vote
+run_first u s = cond (ltb 0 s) (notarizes s) abstains
+
+-- Every node records the notarization and finalization certs of each slot from 1 on, at time 0.
+unfoldable pub run_recorded : Cert → Option ℕ
+run_recorded (notar_cert b) = cond (ltb 0 b) (some 0) none
+run_recorded (fallback_cert b) = none
+run_recorded (skip_cert s) = none
+run_recorded (final_cert s) = cond (ltb 0 s) (some 0) none
+run_recorded (fast_cert b) = none
+
+cond_some : (c : Bool) (t : ℕ) → cond c (some 0) none ≡ some t → c ≡ true
+cond_some true t e = refl
+cond_some false t e = absurd (none-ne-some t e)
+
+cond_stake : (c : Bool) (n : ℕ) → c ≡ true → cond c n 0 ≡ n
+cond_stake true n e = refl
+cond_stake false n e = absurd (std.Bool.false≢true e)
+
+-- A statement the correct validators signed has the signatures of all stake, Mallory's too.
+all_signed : (st : Statement)
+    → honest_signs st ≡ true
+    → 60 * total trio ≤ 100 * stake_of (λ u. u.signed st) trio
+unfolding stake_of total alice bob mallory
+all_signed st e = omega (cond_stake (honest_signs st) 3 e, cond_stake (honest_signs st) 4 e)
+
+run_votes : (c : Cert) (t : ℕ)
+    → run_recorded c ≡ some t
+    → cert_θ c * total trio ≤ 100 * stake_of (λ u. u.signed (cert_vote c)) trio
+unfolding run_recorded honest_signs
+run_votes (notar_cert b) t e = all_signed (notar b) (cond_some (ltb 0 b) t e)
+run_votes (fallback_cert b) t e = absurd (none-ne-some t e)
+run_votes (skip_cert s) t e = absurd (none-ne-some t e)
+run_votes (final_cert s) t e = all_signed (final s) (cond_some (ltb 0 s) t e)
+run_votes (fast_cert b) t e = absurd (none-ne-some t e)
+
+run_exec : Cert → Execution trio
+run_exec c = record {
+  θ = cert_θ c;
+  vote = cert_vote c;
+  approval = final 0;
+  recorded = λ u. run_recorded c;
+  approved_before = λ v t u. false;
+  records_on = λ v t m cv rc. inl (run_votes c t rc);
+  approves_after = λ v t u m cv ab. absurd (std.Bool.false≢true ab);
+}
+
+-- The correct validators' notarization and skip votes are their first-round votes.
+notar_first :
+    (c : Bool) (b : ℕ) → ltb 0 b ≡ c → ltb 0 b ≡ is_notar b (cond c (notarizes b) abstains)
+notar_first true b e = e ∙ sym ((eqb-eq-true_iff b b).1 refl)
+notar_first false b e = e
+
+skip_first : (c : Bool) (s : ℕ) → false ≡ is_skip (cond c (notarizes s) abstains)
+skip_first true s = refl
+skip_first false s = refl
+
+and_false : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and_false true b e = e
+and_false false b e = refl
+
+-- Equal numbers, or not.
+decide : (x y : ℕ) → (x ≡ y) ⊎ (x ≡ y → ⊥)
+decide x y = go (eqb x y) refl
+  where
+    go : (c : Bool) → eqb x y ≡ c → (x ≡ y) ⊎ (x ≡ y → ⊥)
+    go true e = inl ((eqb-eq-true_iff x y).0 e)
+    go false e = inr λ p. std.Bool.false≢true (sym e ∙ (eqb-eq-true_iff x y).1 p)
+
+or_false : (x : Bool) → x ≡ (x || false)
+or_false true = refl
+or_false false = refl
+
+-- In one window, only slot 0 is first.
+first_zero : (b : ℕ) → first_slot (λ s. 0) b ≡ true → b ≡ 0
+unfolding first_slot
+first_zero b e = go (eqb b 0) refl e
+  where
+    go : (c : Bool) → eqb b 0 ≡ c → first_slot (λ s. 0) b ≡ true → b ≡ 0
+    go true q f = (eqb-eq-true_iff b 0).0 q
+    go false q f =
+        absurd (std.Bool.false≢true (sym (or_false false) ∙ sym (ap (λ x. x || false) q) ∙ f))
+
+-- A correct validator's signature on `st`, as `honest_signs`.
+signs_as :
+    (u : Node) (st : Statement) → In u trio → u.correct ≡ true → u.signed st ≡ honest_signs st
+signs_as u st m c = ap (λ f. f st) (honest u m c)
+
+pub example_run : Run trio
+unfolding honest_signs run_recorded run_exec run_first alice bob mallory
+example_run = record {
+  slot = λ b. b;
+  parent = λ b. b - 1;
+  win = λ s. 0;
+  genesis = 0;
+  genesis_slot = refl;
+  exec = run_exec;
+  exec_θ = λ c. refl;
+  exec_vote = λ c. refl;
+  either_notar = λ u b m.
+      every
+        (λ w. w.signed (notar_or_fallback b) ≡ (w.signed (notar b) || w.signed (notar_fallback b)))
+        (or_false (ltb 0 b)) (or_false (ltb 0 b)) refl u m;
+  either_skip = λ u s m.
+      every (λ w. w.signed (skip_or_fallback s) ≡ (w.signed (skip s) || w.signed (skip_fallback s)))
+        refl refl refl u m;
+  first = run_first;
+  notar_signed = λ u b m c. signs_as u (notar b) m c ∙ notar_first (ltb 0 b) b refl;
+  skip_signed = λ u s m c. signs_as u (skip s) m c ∙ skip_first (ltb 0 s) s;
+  view = λ v s u. run_first u s;
+  view_genuine = λ v u s m c. inr refl;
+  final_no_fallback = λ u b m c.
+      ap (λ x. x && u.signed (notar_fallback b)) (signs_as u (final b) m c)
+      ∙ ap (λ x. ltb 0 b && x) (signs_as u (notar_fallback b) m c)
+      ∙ and_false (ltb 0 b) false refl;
+  final_no_skip_fallback = λ u s m c.
+      ap (λ x. x && u.signed (skip_fallback s)) (signs_as u (final s) m c)
+      ∙ ap (λ x. ltb 0 s && x) (signs_as u (skip_fallback s) m c)
+      ∙ and_false (ltb 0 s) false refl;
+  final_notarized = λ u s m c e.
+      let p : ltb 0 s ≡ true = sym (signs_as u (final s) m c) ∙ e in
+      (s, refl, ap (λ x. cond x (notarizes s) abstains) p, (0, ap (λ x. cond x (some 0) none) p));
+  safe_to_notar =
+      λ u b m c e. absurd (std.Bool.false≢true (sym (signs_as u (notar_fallback b) m c) ∙ e));
+  safe_to_skip =
+      λ u s m c e. absurd (std.Bool.false≢true (sym (signs_as u (skip_fallback s) m c) ∙ e));
+  notar_in_window = λ u b m c e nf.
+      let pos = (ltb-eq-true_iff 0 b).0 (sym (signs_as u (notar b) m c) ∙ e) in
+      (omega pos,
+        elim (decide (b - 1) 0) [
+          | inl q ↦ inr q
+          | inr nq ↦ inl (signs_as u (notar (b - 1)) m c ∙ (ltb-eq-true_iff 0 (b - 1)).1 (omega nq))
+        ]);
+  notar_after_parent_ready = λ u b m c e fs.
+      let pos = (ltb-eq-true_iff 0 b).0 (sym (signs_as u (notar b) m c) ∙ e) in
+      absurd (omega (pos, first_zero b fs));
+}
+
+-- Mallory holds 1 of 8 stake, under 20%.
+pub example_assumption : quantumglow.Certs.Assumption1 trio
+unfolding quantumglow.Stake.byzantine total alice bob mallory
+example_assumption = omega
+
+-- Alice finalizes block 1 and Bob block 2, by the slow path.
+pub finalized_one : Finalized trio example_assumption example_run 1
+unfolding example_run run_exec run_recorded
+finalized_one = inr ((alice, here, refl, 0, refl), (alice, here, refl, 0, refl))
+
+pub finalized_two : Finalized trio example_assumption example_run 2
+unfolding example_run run_exec run_recorded
+finalized_two = inr ((bob, there here, refl, 0, refl), (bob, there here, refl, 0, refl))
+
+-- So `safety` applies: block 1 is an ancestor of block 2.
+pub example_safety : Ancestor (λ b. b - 1) 1 2
+unfolding example_run
+example_safety = safety trio example_assumption example_run 1 2 finalized_one finalized_two omega

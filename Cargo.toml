@@ -3,12 +3,12 @@ name = "alpenglow"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
-authors = ["Quentin Kniep <quentin@anza.xyz>"]
-description = "Reference research implementation of the Alpenglow consensus protocol."
+authors = ["Rattleglow contributors"]
+description = "Research implementation of Quantumglow, the post-quantum variant of Alpenglow, forked from Anza's Alpenglow reference implementation."
 license = "Apache-2.0"
-repository = "https://github.com/qkniep/alpenglow"
+repository = "https://github.com/RattleSolana/rattleglow"
 readme = "README.md"
-keywords = ["alpenglow", "solana", "consensus", "distributed-systems"]
+keywords = ["alpenglow", "quantumglow", "post-quantum", "consensus", "solana"]
 categories = ["algorithms", "network-programming", "data-structures"]
 publish = false
 
@@ -16,24 +16,26 @@ publish = false
 aes = { version = "0.9", features = ["hazmat", "zeroize"] }
 async-trait = "0.1"
 anyhow = "1"
-blst = { version = "0.3", features = ["serde", "serde-secret"] }
 clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"], optional = true }
 csv = { version = "1", optional = true }
 ctr = "0.10"
+curve25519-dalek = { version = "5", default-features = false, features = ["zeroize"] }
 derive_more = { version = "2", features = ["add", "add_assign", "as_ref", "from", "into", "sum"] }
 ed25519-zebra = "5"
 either = "1"
 fastrace = "0.7"
-fastrace-opentelemetry = { version = "0.18", optional = true }
+fastrace-opentelemetry = { version = "0.19", optional = true }
 hex-literal = "1"
-hotpath = "0.33"
+hmac = "0.13"
+hotpath = "0.34"
 libc = "0.2"
 log = "0.4"
-logforth = { version = "0.30", features = ["bridge-log", "filter-rustlog"] }
+logforth = { version = "0.34", features = ["bridge-log", "filter-rustlog"] }
+ml-kem = { version = "0.3", features = ["zeroize"] }
 quick_cache = "0.7"
-opentelemetry = { version = "0.32", optional = true }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "internal-logs", "trace"], optional = true }
-opentelemetry_sdk = { version = "0.32", optional = true }
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "internal-logs", "trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", optional = true }
 owo-colors = "4"
 parking_lot = "0.12"
 plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "all_elements", "all_series", "histogram", "line_series"], optional = true }
@@ -45,6 +47,7 @@ serde_json = { version = "1", optional = true }
 sha2 = "0.11"
 smallvec = "1"
 socket2 = "0.6"
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
@@ -59,6 +62,7 @@ hex = "0.4"
 mockall = "0.15"
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 toml = "1"
 
 [features]
@@ -92,10 +96,19 @@ telemetry = [
 ]
 
 [lints.rust]
+missing_docs = "warn"
 unreachable_pub = "warn"
 
 [lints.clippy]
 cast_possible_truncation = "allow"
+# Agave's workspace lints (warnings are denied in CI)
+arithmetic_side_effects = "warn"
+default_trait_access = "warn"
+manual_let_else = "warn"
+uninlined_format_args = "warn"
+used_underscore_binding = "warn"
+# docs
+missing_errors_doc = "warn"
 # panic hygiene
 unwrap_used = "warn"
 dbg_macro = "warn"
@@ -112,6 +125,19 @@ significant_drop_tightening = "warn"
 or_fun_call = "warn"
 unchecked_time_subtraction = "warn"
 
+# Ax signing and verification hash a lot, so tests are slow without an optimized SHA-256.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
 [profile.release]
 debug = true
 overflow-checks = true
@@ -121,6 +147,10 @@ lto = true
 [profile.bench]
 codegen-units = 1
 lto = true
+
+[[test]]
+name = "adversarial"
+required-features = ["test-utils"]
 
 [[bench]]
 name = "crypto"

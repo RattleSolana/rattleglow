@@ -1,0 +1,5 @@
+# Copyright (c) Rattleglow contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Takes the Rattle checkout's options, as Rattle's tests/outside does.
+try-import %workspace%/../../.rattle/rattle/user.bazelrc

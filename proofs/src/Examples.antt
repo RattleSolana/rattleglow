@@ -1,0 +1,330 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An execution that meets every hypothesis of `Execution` and records a weak cert, so the
+-- theorems of `Certs` are not true merely because their hypotheses can't hold together.
+from quantumglow.Certs use Execution
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from quantumglow.Fallback use
+    Node, Slot, Vote, abstains, is_notar, notar_fallback_st, notar_st, notarizes, skip_st, skips
+from quantumglow.Keys use
+    final_vote, find, notar_fallback_vote, notar_vote, refusals, run, sign, skip_vote
+from quantumglow.Stake use In, Validator, here, stake_of, there, total
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- One correct validator holding all stake, which signed everything.
+pub honest : Validator Bool
+honest = record { stake = 1; correct = true; signed = λ s. true }
+
+-- It records the cert at time 0, from the votes, and approvals reach no one.
+pub example : Execution [ honest ]
+unfolding total stake_of honest
+example = record {
+  θ = 60;
+  vote = true;
+  approval = false;
+  recorded = λ v. some 0;
+  approved_before = λ v t u. false;
+  records_on = λ v t m c r. inl omega;
+  approves_after = λ v t u m c a. absurd (false≢true a);
+}
+
+-- A slot of the signer, run on: three notar-fallback votes for different blocks, one of them
+-- again, a fourth, a skip vote, a notarization vote and a finalization vote. The repeat reuses its
+-- key, and the fourth block and the notarization vote after the skip vote are refused.
+pub signer_run :
+    (run (λ j. none) [
+      (notar_fallback_vote, 5),
+      (notar_fallback_vote, 6),
+      (notar_fallback_vote, 5),
+      (notar_fallback_vote, 7),
+      (notar_fallback_vote, 8),
+      (skip_vote, 0),
+      (notar_vote, 3),
+      (final_vote, 0),
+    ]).1
+    ≡ [ (1, 5), (2, 6), (1, 5), (3, 7), (9, 0), (12, 0) ]
+unfolding run sign find
+signer_run = refl
+
+pub signer_refusals :
+    map
+      (λ r. r.0)
+      (refusals (λ j. none) [
+        (notar_fallback_vote, 5),
+        (notar_fallback_vote, 6),
+        (notar_fallback_vote, 7),
+        (notar_fallback_vote, 8),
+        (skip_vote, 0),
+        (notar_vote, 3),
+      ])
+    ≡ [ (notar_fallback_vote, 8), (notar_vote, 3) ]
+unfolding refusals sign find
+signer_refusals = refl
+
+-- An execution with a byzantine validator, in which a correct node records the cert from
+-- approvals alone. Alice (3) and Bob (4) are correct, Mallory (1) is byzantine. The cert needs
+-- votes of 20% of stake; Alice and Mallory sign the vote, Bob does not. Alice records the cert at
+-- time 0 from the votes and approves it; Mallory approves it without having recorded it; Bob,
+-- who did not vote, records it at time 2 from their approvals, 50% of stake.
+pub alice : Validator Bool
+alice = record { stake = 3; correct = true; signed = λ s. s }
+
+pub bob : Validator Bool
+bob = record { stake = 4; correct = true; signed = λ s. false }
+
+pub mallory : Validator Bool
+mallory = record { stake = 1; correct = false; signed = λ s. true }
+
+-- Approvals from Alice after time 0, and from Mallory at any time.
+unfoldable trio_approved : Validator Bool → ℕ → Validator Bool → Bool
+trio_approved v t u =
+    (native.Bool.eqb 3 u.stake && native.Bool.ltb 0 t) || native.Bool.eqb 1 u.stake
+
+-- Alice records at time 0, Bob at time 2, and Mallory, who doesn't count, never.
+unfoldable trio_recorded : Validator Bool → Option ℕ
+trio_recorded u =
+    cond (native.Bool.eqb 3 u.stake) (some 0) (cond (native.Bool.eqb 4 u.stake) (some 2) none)
+
+trio_records_on : (v : Validator Bool) (t : ℕ)
+    → In v [ alice, bob, mallory ]
+    → v.correct ≡ true
+    → trio_recorded v ≡ some t
+    → (20 * total [ alice, bob, mallory ]
+        ≤ 100 * stake_of (quantumglow.Certs.signers true) [ alice, bob, mallory ])
+      ⊎ (20 * total [ alice, bob, mallory ]
+          ≤ 100 * stake_of (trio_approved v t) [ alice, bob, mallory ])
+unfolding total stake_of alice bob mallory trio_recorded trio_approved
+trio_records_on v t here c r = inl omega
+trio_records_on v t (there here) c r =
+    let two : t ≡ 2 = sym ((std.Option.some_inj).0 r) in
+    inr (
+      subst
+        (λ x.
+          20 * total [ alice, bob, mallory ]
+          ≤ 100 * stake_of (trio_approved bob x) [ alice, bob, mallory ])
+        (sym two) omega)
+trio_records_on v t (there (there here)) c r = absurd (false≢true c)
+trio_records_on v t (there (there (there i))) c r = elim i [ ]
+
+trio_approves_after : (v : Validator Bool) (t : ℕ) (u : Validator Bool)
+    → In u [ alice, bob, mallory ]
+    → u.correct ≡ true
+    → trio_approved v t u ≡ true
+    → (t' : ℕ) × (trio_recorded u ≡ some t') × (t' < t)
+unfolding alice bob mallory trio_recorded trio_approved
+trio_approves_after v t u here c a = (0, refl, (native.Bool.ltb-eq-true_iff 0 t).0 (or_false _ a))
+  where
+    or_false : (x : Bool) → (x || false) ≡ true → x ≡ true
+    or_false true e = refl
+    or_false false e = e
+trio_approves_after v t u (there here) c a = absurd (false≢true a)
+trio_approves_after v t u (there (there here)) c a = absurd (false≢true c)
+trio_approves_after v t u (there (there (there i))) c a = elim i [ ]
+
+pub trio : Execution [ alice, bob, mallory ]
+trio = record {
+  θ = 20;
+  vote = true;
+  approval = false;
+  recorded = trio_recorded;
+  approved_before = trio_approved;
+  records_on = trio_records_on;
+  approves_after = trio_approves_after;
+}
+
+pub trio_assumption : quantumglow.Certs.Assumption1 [ alice, bob, mallory ]
+unfolding quantumglow.Stake.byzantine total alice bob mallory
+trio_assumption = omega
+
+-- So Lemma 66 applies to Bob's record: correct validators holding more than 0% of stake voted.
+pub trio_voters :
+    20 * total [ alice, bob, mallory ]
+    < 100 * stake_of (λ w. w.signed true && w.correct) [ alice, bob, mallory ]
+      + 20 * total [ alice, bob, mallory ]
+unfolding trio bob trio_recorded
+trio_voters =
+    quantumglow.Certs.weak_cert_has_correct_voters [ alice, bob, mallory ] trio trio_assumption bob
+      2 (there here) refl refl
+
+-- Example 49 and Table 10 of the paper: a slot in which four blocks, 1 to 4, all get
+-- notar-fallback certs, so the bound of Lemma 48 is reached. Groups A, B and C (6 each) vote to
+-- notarize blocks 1, 2 and 3, and D1 to D3 (1 each) block 4; E (17) votes to skip; F (7) is
+-- byzantine, here as F1 and F2 (3 each) and F3 (1). Each correct group casts notar-fallback
+-- votes for two blocks (E for block 4 alone), after F1 and F2 showed it notarization votes for
+-- just those blocks and F3 a skip vote. Byzantine validators sign every statement of the slot,
+-- F1 to F3 each with a tag `notar_st 101` to `103` that tells them apart.
+unfoldable pub in_range : ℕ → Bool
+in_range b = native.Bool.ltb 0 b && native.Bool.ltb b 5
+
+unfoldable pub group : ℕ → ℕ → ℕ → ℕ → Node
+group st n x y = record { stake = st; correct = true; signed = signs }
+  where
+    signs : quantumglow.Fallback.Statement → Bool
+    signs skip_st = native.Bool.eqb 0 n
+    signs (notar_st b) = cond (native.Bool.ltb 0 n) (native.Bool.eqb n b) false
+    signs (notar_fallback_st b) = native.Bool.eqb x b || native.Bool.eqb y b
+
+unfoldable pub group_f : ℕ → ℕ → Node
+group_f st tag = record { stake = st; correct = false; signed = signs }
+  where
+    signs : quantumglow.Fallback.Statement → Bool
+    signs skip_st = true
+    signs (notar_st b) = in_range b || native.Bool.eqb tag b
+    signs (notar_fallback_st b) = in_range b
+
+-- A correct group: stake, the block it notarizes (0: it skips), and its two fallback blocks.
+unfoldable pub table10 : List Node
+table10 = [ group 6 1 2 3, group 6 2 1 3, group 6 3 1 2, group 1 4 2 3, group 1 4 1 3,
+    group 1 4 1 2, group 17 0 4 4, group_f 3 101, group_f 3 102, group_f 1 103 ]
+
+-- A node's first-round vote, read from its signatures.
+unfoldable pub first10 : Node → Vote
+first10 u = cond (u.signed skip_st) skips (
+    cond (u.signed (notar_st 1)) (notarizes 1) (
+      cond (u.signed (notar_st 2)) (notarizes 2) (
+        cond (u.signed (notar_st 3)) (notarizes 3)
+          (cond (u.signed (notar_st 4)) (notarizes 4) abstains))))
+
+-- The lower and higher of the blocks a node casts notar-fallback votes for.
+unfoldable pub low : Node → ℕ
+low v =
+    cond (v.signed (notar_fallback_st 1)) 1
+      (cond (v.signed (notar_fallback_st 2)) 2 (cond (v.signed (notar_fallback_st 3)) 3 4))
+
+unfoldable pub high : Node → ℕ
+high v =
+    cond (v.signed (notar_fallback_st 4)) 4
+      (cond (v.signed (notar_fallback_st 3)) 3 (cond (v.signed (notar_fallback_st 2)) 2 1))
+
+-- What node `v` sees of `u`: F1 and F2 show it notarization votes for its two fallback blocks,
+-- F3 a skip vote, and correct validators their own vote.
+unfoldable pub view10 : Node → Node → Vote
+view10 v u = cond (u.signed (notar_st 101)) (notarizes (low v)) (
+    cond (u.signed (notar_st 102)) (notarizes (high v))
+      (cond (u.signed (notar_st 103)) skips (first10 u)))
+
+-- Membership in Table 10, case by case.
+t10_signed : (u : Node) (b : ℕ)
+    → In u table10
+    → u.correct ≡ true
+    → u.signed (notar_st b) ≡ is_notar b (first10 u)
+unfolding table10 group group_f first10
+t10_signed u b here c = refl
+t10_signed u b (there here) c = refl
+t10_signed u b (there (there here)) c = refl
+t10_signed u b (there (there (there here))) c = refl
+t10_signed u b (there (there (there (there here)))) c = refl
+t10_signed u b (there (there (there (there (there here))))) c = refl
+t10_signed u b (there (there (there (there (there (there here)))))) c = refl
+t10_signed u b (there (there (there (there (there (there (there here))))))) c =
+    absurd (false≢true c)
+t10_signed u b (there (there (there (there (there (there (there (there here)))))))) c =
+    absurd (false≢true c)
+t10_signed u b (there (there (there (there (there (there (there (there (there here))))))))) c =
+    absurd (false≢true c)
+t10_signed u b (there (there (there (there (there (there (there (there (there (there i)))))))))) c =
+    elim i [ ]
+
+t10_genuine : (v u : Node)
+    → In u table10
+    → u.correct ≡ true
+    → (view10 v u ≡ abstains) ⊎ (view10 v u ≡ first10 u)
+unfolding table10 group group_f view10
+t10_genuine v u here c = inr refl
+t10_genuine v u (there here) c = inr refl
+t10_genuine v u (there (there here)) c = inr refl
+t10_genuine v u (there (there (there here))) c = inr refl
+t10_genuine v u (there (there (there (there here)))) c = inr refl
+t10_genuine v u (there (there (there (there (there here))))) c = inr refl
+t10_genuine v u (there (there (there (there (there (there here)))))) c = inr refl
+t10_genuine v u (there (there (there (there (there (there (there here))))))) c =
+    absurd (false≢true c)
+t10_genuine v u (there (there (there (there (there (there (there (there here)))))))) c =
+    absurd (false≢true c)
+t10_genuine v u (there (there (there (there (there (there (there (there (there here))))))))) c =
+    absurd (false≢true c)
+t10_genuine v u (there (there (there (there (there (there (there (there (there (there i))))))))))
+      c =
+    elim i [ ]
+
+-- A block among two that `eqb` matches is one of them.
+either_of : (x y b : ℕ) → (native.Bool.eqb x b || native.Bool.eqb y b) ≡ true → (b ≡ x) ⊎ (b ≡ y)
+either_of x y b e = elim (bool_split (native.Bool.eqb x b)) [
+  | inl t ↦ inl (sym ((native.Bool.eqb-eq-true_iff x b).0 t))
+  | inr f ↦ inr (sym
+        ((native.Bool.eqb-eq-true_iff y b).0 (subst (λ z. (z || native.Bool.eqb y b) ≡ true) f e)))
+]
+  where
+    bool_split : (z : Bool) → (z ≡ true) ⊎ (z ≡ false)
+    bool_split true = inl refl
+    bool_split false = inr refl
+
+-- What each correct group sees makes its notar-fallback votes safe.
+t10_safe_pair : (st n x y b : ℕ)
+    → quantumglow.Fallback.SafeToNotar table10 (view10 (group st n x y)) x
+    → quantumglow.Fallback.SafeToNotar table10 (view10 (group st n x y)) y
+    → (group st n x y).signed (notar_fallback_st b) ≡ true
+    → quantumglow.Fallback.SafeToNotar table10 (view10 (group st n x y)) b
+unfolding group
+t10_safe_pair st n x y b sx sy e = elim (either_of x y b e) [
+  | inl q ↦
+      subst (λ z. quantumglow.Fallback.SafeToNotar table10 (view10 (group st n x y)) z) (sym q) sx
+  | inr q ↦
+      subst (λ z. quantumglow.Fallback.SafeToNotar table10 (view10 (group st n x y)) z) (sym q) sy
+]
+
+t10_safe : (v : Node) (b : ℕ)
+    → In v table10
+    → v.correct ≡ true
+    → v.signed (notar_fallback_st b) ≡ true
+    → quantumglow.Fallback.SafeToNotar table10 (view10 v) b
+unfolding table10 group group_f view10 first10 low high in_range stake_of total
+t10_safe v b here c e = t10_safe_pair 6 1 2 3 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there here) c e = t10_safe_pair 6 2 1 3 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there (there here)) c e =
+    t10_safe_pair 6 3 1 2 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there (there (there here))) c e =
+    t10_safe_pair 1 4 2 3 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there (there (there (there here)))) c e =
+    t10_safe_pair 1 4 1 3 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there (there (there (there (there here))))) c e =
+    t10_safe_pair 1 4 1 2 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there (there (there (there (there (there here)))))) c e =
+    t10_safe_pair 17 0 4 4 b (inr (omega, omega)) (inr (omega, omega)) e
+t10_safe v b (there (there (there (there (there (there (there here))))))) c e =
+    absurd (false≢true c)
+t10_safe v b (there (there (there (there (there (there (there (there here)))))))) c e =
+    absurd (false≢true c)
+t10_safe v b (there (there (there (there (there (there (there (there (there here))))))))) c e =
+    absurd (false≢true c)
+t10_safe v b (there (there (there (there (there (there (there (there (there (there i)))))))))) c e =
+    elim i [ ]
+
+pub table10_slot : Slot table10
+table10_slot = record {
+  first = first10;
+  notar_signed = t10_signed;
+  view = view10;
+  view_genuine = t10_genuine;
+  safe_to_notar = t10_safe;
+}
+
+-- Group F holds 7 of 45 stake, less than 20%.
+pub table10_assumption : quantumglow.Fallback.Assumption1 table10
+unfolding quantumglow.Stake.byzantine total table10 group group_f
+table10_assumption = omega
+
+-- All four blocks have notar-fallback certs: notarization and notar-fallback votes of 27 of
+-- 45 stake, 60%. So Lemma 48's bound of four is reached.
+pub table10_four_certs :
+    quantumglow.Fallback.Cert table10 table10_slot 1
+    × quantumglow.Fallback.Cert table10 table10_slot 2
+    × quantumglow.Fallback.Cert table10 table10_slot 3
+    × quantumglow.Fallback.Cert table10 table10_slot 4
+unfolding table10 group group_f in_range stake_of total
+table10_four_certs = (omega, omega, omega, omega)

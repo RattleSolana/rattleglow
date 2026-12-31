@@ -1,0 +1,522 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Quantumglow's liveness with timing (white paper v1.2, §5.6): Lemma 69, Lemma 72 and Theorem 4,
+-- Theorem 2 of Alpenglow for Quantumglow. After GST, a strong cert one correct node holds
+-- reaches all within 2Δ; and the blocks of a correct leader's window are voted for by all
+-- correct nodes and fast-finalized.
+--
+-- Time is a natural number. After GST, what a correct node sent by time `t` arrives by `t + Δ`.
+-- Votor's, the pool's and Rotor's rules for correct nodes are hypotheses, each a reading of one
+-- line or definition of the paper. Leader windows are four slots long, as in `Liveness.antt`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_right
+from quantumglow.Certs use Assumption1
+from quantumglow.Liveness use
+    InWindow, both, correct_majority, lt_cases, notarized_same, notarizes_not_skips, notarizes_of,
+    notarizes_self
+from quantumglow.Safety use
+    Cert, Node, Vote, against, fallback_cert, is_notar, notarizes, skip_cert, skips
+from quantumglow.Stake use
+    In, byzantine, here, signer_of_positive, signers_le_correct_and_byzantine, stake_of, there,
+    total
+from quantumglow.Sums use correct_and_byzantine, stake_of_byzantine, stake_of_mono
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (vs : List Node) where
+  -- How approvals travel and certs are recorded, in time.
+  pub record Timing : Type 0 where
+    -- The slot of each block, and the genesis block.
+    pub slot : ℕ → ℕ
+    pub genesis : ℕ
+    pub genesis_slot : slot genesis ≡ 0
+    -- Global stabilization time, and the bound on message delay after it.
+    pub gst : ℕ
+    pub Δ : ℕ
+    -- `approved u c t`: by time `t`, `u` sent its approval of cert `c`.
+    pub approved : Node → Cert → ℕ → Bool
+    -- `holds w u c t`: by time `t`, `w`'s pool holds `u`'s approval of `c`.
+    pub holds : Node → Node → Cert → ℕ → Bool
+    -- `strong w c t`: by time `t`, `w`'s pool holds the strong cert `c`.
+    pub strong : Node → Cert → ℕ → Bool
+    -- Partial synchrony: after GST, what a correct node sent by time `t` reaches every correct
+    -- node by `t + Δ`.
+    pub delivered : (u w : Node) (c : Cert) (t : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → In w vs
+        → w.correct ≡ true
+        → gst ≤ t
+        → approved u c t ≡ true
+        → holds w u c (t + Δ) ≡ true
+    -- A correct node's approval is received only once sent: signatures are not forged.
+    pub authentic : (u w : Node) (c : Cert) (t : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → holds w u c t ≡ true
+        → approved u c t ≡ true
+    -- Definitions 61 and 62: once approvals from 20% of stake are in the pool, the weak cert is
+    -- recorded and the node sends its approval.
+    pub approves_on : (w : Node) (c : Cert) (t : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → 20 * total vs ≤ 100 * stake_of (λ u. holds w u c t) vs
+        → approved w c t ≡ true
+    -- Definition 63: the strong cert is recorded once approvals from 60% of stake are in the
+    -- pool, and only then.
+    pub strong_on : (w : Node) (c : Cert) (t : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → 60 * total vs ≤ 100 * stake_of (λ u. holds w u c t) vs
+        → strong w c t ≡ true
+    pub strong_needs : (w : Node) (c : Cert) (t : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → strong w c t ≡ true
+        → 60 * total vs ≤ 100 * stake_of (λ u. holds w u c t) vs
+
+  -- Definition 64, ParentReady for window `k` with parent `b` by time `t`: a strong
+  -- notar-fallback cert of `b`, or the genesis block, and strong skip certs of the slots
+  -- between.
+  abbrev pub Ready : Timing → Node → ℕ → ℕ → ℕ → Type 0
+  Ready l w k b t =
+      ((l.strong w (fallback_cert b) t ≡ true) ⊎ (b ≡ l.genesis))
+      × (l.slot b < 4 * k)
+      × ((i : ℕ) → l.slot b < i → i < 4 * k → l.strong w (skip_cert i) t ≡ true)
+
+  -- Lemma 69's step for one cert: a strong cert a correct node holds at time `t`, after GST,
+  -- all correct nodes hold by `t + 2Δ`. The approvals behind it include correct ones from
+  -- more than 40% of stake, which reach every correct node by `t + Δ`; so all correct nodes
+  -- approve by then, and hold the approvals of all correct nodes by `t + 2Δ`.
+  pub strong_spreads : (l : Timing) (v w : Node) (c : Cert) (t : ℕ)
+      → Assumption1 vs
+      → In v vs
+      → v.correct ≡ true
+      → In w vs
+      → w.correct ≡ true
+      → l.gst ≤ t
+      → l.strong v c t ≡ true
+      → l.strong w c (t + 2 * l.Δ) ≡ true
+  strong_spreads l v w c t a mv cv mw cw g s =
+      let backing = l.strong_needs v c t mv cv s in
+      let honest = signers_le_correct_and_byzantine (λ u. l.holds v u c t) vs in
+      let everyone_approves : (x : Node)
+          → In x vs
+          → x.correct ≡ true
+          → l.approved x c (t + l.Δ) ≡ true =
+        λ x mx cx. l.approves_on x c (t + l.Δ) mx cx (
+          omega (backing, honest, a,
+            stake_of_mono (λ u. l.holds v u c t && u.correct) (λ u. l.holds x u c (t + l.Δ)) vs
+              λ u mu e.
+                let h = both (l.holds v u c t) u.correct e in
+                l.delivered u x c t mu h.1 mx cx g (l.authentic u v c t mu h.1 h.0))) in
+      let e : t + l.Δ + l.Δ ≡ t + 2 * l.Δ = omega in
+      std.Path.subst (λ τ. l.strong w c τ ≡ true) e
+        (l.strong_on w c (t + l.Δ + l.Δ) mw cw (
+          omega (correct_and_byzantine vs, a,
+            stake_of_mono (λ u. u.correct) (λ u. l.holds w u c (t + l.Δ + l.Δ)) vs
+              λ u mu cu.
+                l.delivered u w c (t + l.Δ) mu cu mw cw (omega g) (everyone_approves u mu cu))))
+
+  -- Lemma 69 (ParentReady completeness): if a correct node emits ParentReady at time `t` after
+  -- GST, all correct nodes emit the same event by `t + 2Δ`.
+  pub ready_spreads : (l : Timing) (v w : Node) (k b t : ℕ)
+      → Assumption1 vs
+      → In v vs
+      → v.correct ≡ true
+      → In w vs
+      → w.correct ≡ true
+      → l.gst ≤ t
+      → Ready l v k b t
+      → Ready l w k b (t + 2 * l.Δ)
+  ready_spreads l v w k b t a mv cv mw cw g r =
+      (elim r.0 [
+        | inl s ↦ inl (strong_spreads l v w (fallback_cert b) t a mv cv mw cw g s)
+        | inr e ↦ inr e
+      ],
+        r.1, λ i lo hi. strong_spreads l v w (skip_cert i) t a mv cv mw cw g (r.2 i lo hi))
+
+  -- A leader window `k` with a correct leader, after GST: Votor's, the pool's and Rotor's rules
+  -- for it. `block i` is the leader's block in slot `i` of the window.
+  pub record Window (l : Timing) (k : ℕ) : Type 0 where
+    pub leader : Node
+    pub leader_in : In leader vs
+    pub leader_correct : leader.correct ≡ true
+    pub block : ℕ → ℕ
+    -- The parent the leader builds the window's first block on.
+    pub parent : ℕ
+    -- ∆block, and ∆timeout of Definition 65.
+    pub Δblock : ℕ
+    pub Δtimeout : ℕ
+    -- Definition 65 sets ∆timeout to 4∆, more than the time for the leader to see the certs
+    -- (at most 2∆, by Lemma 69) and Rotor's latency (less than 2∆, as `rotor` says) together.
+    -- A block takes some time to send, so ∆block is positive.
+    pub margin : 4 * l.Δ ≤ Δtimeout
+    pub Δblock_pos : 0 < Δblock
+    -- `set w`: when `w` sets the timeouts of the window. Corollary 35 and Definition 17: a
+    -- correct node sets them when it emits its first ParentReady for the window.
+    pub set : Node → ℕ
+    pub set_ready : (w : Node) → In w vs → w.correct ≡ true → (b : ℕ) × Ready l w k b (set w)
+    pub set_first : (w : Node) (b t : ℕ) → In w vs → w.correct ≡ true → Ready l w k b t → set w ≤ t
+    -- Algorithm 3: the leader builds on the parent of its first ParentReady, and has sent the
+    -- block of slot `i` whole by `(i - 4k + 1) ∆block` later; Rotor succeeds, so every correct
+    -- node receives it in less than 2∆ (`received w i`: when `w` received the block of slot `i`).
+    -- Definition 65 takes the bounds in ∆timeout to be more than the latencies; the strict bound
+    -- here is what lets ∆timeout be 4∆ (D23).
+    pub leader_parent : Ready l leader k parent (set leader)
+    pub received : Node → ℕ → ℕ
+    pub rotor : (w : Node) (i : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → InWindow k i
+        → received w i < set leader + (i - 4 * k + 1) * Δblock + 2 * l.Δ
+    -- Each correct node handles its events one at a time: `step w i` is the event in which it
+    -- casts its first-round vote in slot `i`, `first w i`, and `at w n` the time of event `n`.
+    pub first : Node → ℕ → Vote
+    pub step : Node → ℕ → ℕ
+    pub at : Node → ℕ → ℕ
+    pub at_mono : (w : Node) (n n' : ℕ) → In w vs → w.correct ≡ true → n ≤ n' → at w n ≤ at w n'
+    -- The leader is correct, so the only valid block of a slot is its own, and a correct node
+    -- votes to notarize only valid blocks it received.
+    pub valid : (w : Node) (i x : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → InWindow k i
+        → first w i ≡ notarizes x
+        → x ≡ block i
+    -- Algorithm 2, line 11: past the window's first slot, a notarization vote follows one for
+    -- the parent, the leader's block of the slot before.
+    pub chain : (w : Node) (i : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → InWindow k i
+        → 4 * k < i
+        → first w i ≡ notarizes (block i)
+        → first w (i - 1) ≡ notarizes (block (i - 1))
+    -- Algorithms 1 and 2 (`checkPendingBlocks`, `tryNotar`): by any time `T` at which a correct
+    -- node has received the block of slot `i`, and has ParentReady for its parent in the first
+    -- slot, or else voted to notarize the block of the slot before, it has voted in slot `i`:
+    -- for the block, or to skip if it skipped before.
+    pub notar_by : (w : Node) (i T : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → InWindow k i
+        → received w i ≤ T
+        → ((i ≡ 4 * k) × (T' : ℕ) × (T' ≤ T) × Ready l w k parent T')
+          ⊎ ((4 * k < i)
+              × (first w (i - 1) ≡ notarizes (block (i - 1)))
+              × (at w (step w (i - 1)) ≤ T))
+        → ((first w i ≡ notarizes (block i)) ⊎ (first w i ≡ skips)) × (at w (step w i) ≤ T)
+    -- Algorithms 1 and 2: a skip vote in the window comes from `trySkipWindow(j)`, for a slot `j`
+    -- of the window, after one of:
+    -- - Timeout(j), scheduled at `set w + ∆timeout + (j - 4k + 1) ∆block` (Definition 17), with
+    --   no vote in slot `j` before it;
+    -- - SafeToNotar(j, x), after the node voted in slot `j`, but not for `x`, with notarization
+    --   votes for `x` from 20% of stake, which both conditions of Definition 16 imply; of the
+    --   votes in the pool, correct validators' are their first-round votes, and byzantine ones
+    --   hold the rest;
+    -- - SafeToSkip(j), after the node voted to notarize a block in slot `j`, with skip votes
+    --   and notarizations of other blocks from 40% of stake; Definition 16's count, skip(j) +
+    --   Σ notar − max notar, is at most the count against the leader's block.
+    pub skip_cause : (w : Node) (i : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → InWindow k i
+        → first w i ≡ skips
+        → (j : ℕ) × InWindow k j
+          × (((set w + Δtimeout + (j - 4 * k + 1) * Δblock ≤ at w (step w i))
+                × (step w i ≤ step w j))
+              ⊎ ((step w j < step w i)
+                  × (x : ℕ) × ((first w j ≡ skips)
+                      ⊎ ((y : ℕ) × (first w j ≡ notarizes y) × (y ≡ x → ⊥)))
+                  × (total vs
+                      ≤ 5
+                        * (stake_of (λ u. is_notar x (first u j) && u.correct) vs + byzantine vs)))
+              ⊎ ((step w j < step w i)
+                  × (y : ℕ) × (first w j ≡ notarizes y)
+                  × (2 * total vs
+                      ≤ 5
+                        * (stake_of (λ u. against (block j) (first u j) && u.correct) vs
+                            + byzantine vs))))
+    -- Table 6: a node records the fast-finalization cert of a block once notarization votes
+    -- from 80% of stake are in its pool.
+    pub fast_final : Node → ℕ → Bool
+    pub fast_on : (w : Node) (i : ℕ)
+        → In w vs
+        → w.correct ≡ true
+        → 80 * total vs ≤ 100 * stake_of (λ u. is_notar (block i) (first u i) && u.correct) vs
+        → fast_final w i ≡ true
+
+  -- Lemma 72: once a correct node sets the timeouts of a window after GST, at time `t`, all
+  -- correct nodes emit the same ParentReady, and set the timeouts, by `t + 2Δ`. (The paper
+  -- states it for the first correct node; it holds for any.)
+  pub window_ready : (l : Timing) (k : ℕ) (x : Window l k) (v w : Node)
+      → Assumption1 vs
+      → In v vs
+      → v.correct ≡ true
+      → In w vs
+      → w.correct ≡ true
+      → l.gst ≤ x.set v
+      → (b : ℕ) × Ready l w k b (x.set v + 2 * l.Δ) × (x.set w ≤ x.set v + 2 * l.Δ)
+  window_ready l k x v w a mv cv mw cw g =
+      let r = x.set_ready v mv cv in
+      let r' = ready_spreads l v w k r.0 (x.set v) a mv cv mw cw g r.1 in
+      (r.0, r', x.set_first w r.0 (x.set v + 2 * l.Δ) mw cw r')
+
+  -- No correct node set the window's timeouts before GST.
+  abbrev pub AfterGst : (l : Timing) (k : ℕ) → Window l k → Type 0
+  AfterGst l k x = (w : Node) → In w vs → w.correct ≡ true → l.gst ≤ x.set w
+
+  -- The time by which a correct node `w` votes in slot `i` of the window: just before
+  -- `set w + 4Δ + (i - 4k + 1) ∆block`, and so before its Timeout(i).
+  abbrev pub due : (l : Timing) (k : ℕ) → Window l k → Node → ℕ → ℕ
+  due l k x w i = x.set w + 4 * l.Δ + (i - 4 * k + 1) * x.Δblock - 1
+
+  -- All correct nodes voted to notarize the leader's block of slot `i` by their due time.
+  abbrev pub Done : (l : Timing) (k : ℕ) → Window l k → ℕ → Type 0
+  Done l k x i =
+      (w : Node)
+      → In w vs
+      → w.correct ≡ true
+      → (x.first w i ≡ notarizes (x.block i)) × (x.at w (x.step w i) ≤ due l k x w i)
+
+  -- A notarization vote in the window comes with ones for the leader's blocks of the slots
+  -- before it (Algorithm 2, line 11).
+  chain_down : (l : Timing) (k : ℕ) (x : Window l k) (w : Node) (i : ℕ)
+      → In w vs
+      → w.correct ≡ true
+      → InWindow k i
+      → (d j : ℕ) → i + d ≡ j
+      → InWindow k j
+      → x.first w j ≡ notarizes (x.block j)
+      → x.first w i ≡ notarizes (x.block i)
+  chain_down l k x w i mw cw ins zero j e inj f =
+      let same : j ≡ i = omega e in std.Path.subst (λ y. x.first w y ≡ notarizes (x.block y)) same f
+  chain_down l k x w i mw cw ins (suc d) j e inj f =
+      chain_down l k x w i mw cw ins d (j - 1) omega (omega (e, ins.0), omega inj.1)
+        (x.chain w j mw cw inj (omega (e, ins.0)) f)
+
+  -- The leader emits ParentReady within 2Δ of any correct node (Lemma 72).
+  leader_soon : (l : Timing) (k : ℕ) (x : Window l k) (w : Node)
+      → Assumption1 vs
+      → AfterGst l k x
+      → In w vs
+      → w.correct ≡ true
+      → x.set x.leader ≤ x.set w + 2 * l.Δ
+  leader_soon l k x w a g mw cw =
+      (window_ready l k x w x.leader a mw cw x.leader_in x.leader_correct (g w mw cw)).2
+
+  -- Theorem 2's argument for one slot `i` of the window, given the slots before it: every
+  -- correct node votes to notarize the leader's block by its due time. A skip vote would have
+  -- a cause; by induction over the node's events, none can come first.
+  slot_done : (l : Timing) (k : ℕ) (x : Window l k) (i : ℕ)
+      → Assumption1 vs
+      → AfterGst l k x
+      → InWindow k i
+      → ((j : ℕ) → InWindow k j → j < i → Done l k x j)
+      → Done l k x i
+  slot_done l k x i a g ins before w mw cw =
+      let soon = leader_soon l k x w a g mw cw in
+      let parent_ready =
+        ready_spreads l x.leader w k x.parent (x.set x.leader) a x.leader_in x.leader_correct mw cw
+          (g x.leader x.leader_in x.leader_correct) x.leader_parent in
+      let one : 1 * x.Δblock ≤ (i - 4 * k + 1) * x.Δblock =
+        mul-le-mul_right x.Δblock (omega ins.0) in
+      let T = due l k x w i in
+      let condition : ((i ≡ 4 * k) × (T' : ℕ) × (T' ≤ T) × Ready l w k x.parent T')
+          ⊎ ((4 * k < i)
+              × (x.first w (i - 1) ≡ notarizes (x.block (i - 1)))
+              × (x.at w (x.step w (i - 1)) ≤ T)) =
+        elim (lt_cases (4 * k) i) [
+          | inl lt ↦
+              let d = before (i - 1) (omega ins.0, omega ins.1) omega w mw cw in
+              let step : (i - 1 - 4 * k + 1) * x.Δblock ≤ (i - 4 * k + 1) * x.Δblock =
+                mul-le-mul_right x.Δblock omega in
+              inr (lt, d.0, omega (d.1, step))
+          | inr ge ↦ inl (omega (ge, ins.0), x.set x.leader + 2 * l.Δ,
+              omega (soon, one, x.Δblock_pos), parent_ready)
+        ] in
+      let voted =
+        x.notar_by w i (due l k x w i) mw cw ins (omega (x.rotor w i mw cw ins, soon)) condition in
+      elim voted.0 [
+        | inl n ↦ (n, voted.1)
+        | inr sk ↦ absurd (below sk voted.1 (suc (x.step w i)) (x.step w i) omega i ins refl sk)
+      ]
+    where
+      -- If `w` skipped slot `i` by its due time, no skip vote of `w` in the window comes in an
+      -- event before `N`.
+      below :
+          x.first w i ≡ skips
+          → x.at w (x.step w i) ≤ due l k x w i
+          → (N n : ℕ) → n < N
+          → (j : ℕ) → InWindow k j
+          → x.step w j ≡ n
+          → x.first w j ≡ skips
+          → ⊥
+      below sk tb zero n lt j inj e sj = omega lt
+      below sk tb (suc N) n lt j inj e sj =
+          let earlier : (j' : ℕ)
+              → InWindow k j'
+              → x.step w j' < x.step w j
+              → x.first w j' ≡ skips
+              → ⊥ =
+            λ j' inj' lt' sj'. below sk tb N (x.step w j') (omega (lt, lt', e)) j' inj' refl sj' in
+          let c = x.skip_cause w j mw cw inj sj in
+          elim c.2 [
+            | inl timeout ↦ elim (lt_cases c.0 i) [
+              | inl lo ↦
+                  let d = before c.0 c.1 lo w mw cw in
+                  omega (timeout.0, d.1, x.margin,
+                    x.at_mono w (x.step w j) (x.step w c.0) mw cw timeout.1)
+              | inr hi ↦
+                  let later : (i - 4 * k + 1) * x.Δblock ≤ (c.0 - 4 * k + 1) * x.Δblock =
+                    mul-le-mul_right x.Δblock omega in
+                  elim (lt_cases (x.step w i) (x.step w j)) [
+                    | inl first_i ↦ earlier i ins first_i sk
+                    | inr after ↦ omega (timeout.0, later, x.margin, tb,
+                        x.at_mono w (x.step w j) (x.step w i) mw cw after)
+                  ]
+            ]
+            | inr rest ↦ elim rest [
+              | inl notar ↦
+                  let voter =
+                    signer_of_positive (λ u. is_notar notar.1 (x.first u c.0) && u.correct) vs
+                      (omega (notar.3, a)) in
+                  let vb = both _ _ voter.2 in
+                  let is_block =
+                    x.valid voter.0 c.0 notar.1 voter.1 vb.1 c.1
+                      (notarizes_of notar.1 (x.first voter.0 c.0) vb.0) in
+                  elim notar.2 [
+                    | inl skipped ↦ earlier c.0 c.1 notar.0 skipped
+                    | inr other ↦
+                        other.2 (x.valid w c.0 other.0 mw cw c.1 other.1 ∙ std.Path.sym is_block)
+                  ]
+              | inr skip ↦ elim (lt_cases c.0 i) [
+                | inl lo ↦
+                    let none_against =
+                      stake_of_mono (λ u. against (x.block c.0) (x.first u c.0) && u.correct)
+                        (λ u. not u.correct) vs
+                        λ u mu e.
+                          let ub = both _ _ e in
+                          let f = (before c.0 c.1 lo u mu ub.1).0 in
+                          absurd (std.Bool.false≢true (
+                            std.Path.sym
+                              (ap (against (x.block c.0)) f ∙ ap not (notarizes_self (x.block c.0)))
+                            ∙ ub.0)) in
+                    omega (skip.3, none_against, stake_of_byzantine vs, a)
+                | inr hi ↦
+                    let mine =
+                      std.Path.subst (λ y. x.first w c.0 ≡ notarizes y)
+                        (x.valid w c.0 skip.1 mw cw c.1 skip.2) skip.2 in
+                    notarizes_not_skips (x.block i) (
+                      std.Path.sym (chain_down l k x w i mw cw ins (c.0 - i) c.0 omega c.1 mine)
+                      ∙ sk)
+              ]
+            ]
+          ]
+
+  -- Every slot of the window before `4k + m`.
+  all_done : (l : Timing) (k : ℕ) (x : Window l k)
+      → Assumption1 vs
+      → AfterGst l k x
+      → (m j : ℕ) → InWindow k j
+      → j < 4 * k + m
+      → Done l k x j
+  all_done l k x a g zero j inj lt = absurd (omega (inj.0, lt))
+  all_done l k x a g (suc m) j inj lt = elim (lt_cases j (4 * k + m)) [
+    | inl lo ↦ all_done l k x a g m j inj lo
+    | inr hi ↦
+        slot_done l k x j a g inj λ j' inj' lt'. all_done l k x a g m j' inj' (omega (lt', hi, lt))
+  ]
+
+  -- Theorem 4 (Theorem 2 for Quantumglow): in a window with a correct leader whose timeouts no
+  -- correct node set before GST, and in which Rotor succeeds, all correct nodes vote to
+  -- notarize the leader's blocks and record their fast-finalization certs.
+  pub correct_leader_finalizes : (l : Timing) (k : ℕ) (x : Window l k)
+      → Assumption1 vs
+      → AfterGst l k x
+      → (i : ℕ) → InWindow k i
+      → (w : Node) → In w vs
+      → w.correct ≡ true
+      → (x.first w i ≡ notarizes (x.block i)) × (x.fast_final w i ≡ true)
+  correct_leader_finalizes l k x a g i ins w mw cw =
+      let done = all_done l k x a g 4 i ins ins.1 in
+      ((done w mw cw).0,
+        x.fast_on w i mw cw (
+          omega (
+            correct_majority vs (λ u. is_notar (x.block i) (x.first u i)) a
+              λ u mu cu. ap (is_notar (x.block i)) (done u mu cu).0 ∙ notarizes_self (x.block i))))
+
+-- An example: one correct validator, holding all stake, leads window 1 and votes for each of its
+-- blocks as soon as the window starts. It meets every hypothesis of `Timing` and `Window`, so
+-- the theorems above are not true merely because their hypotheses can't hold together.
+pub steady : Node
+steady = record { stake = 1; correct = true; signed = λ s. false }
+
+only_steady : (u : Node) → In u [ steady ] → u ≡ steady
+only_steady u here = refl
+only_steady u (there i) = elim i [ ]
+
+-- Everything is approved, delivered and strong from time 0.
+unfoldable pub steady_timing : Timing [ steady ]
+unfolding stake_of total steady
+steady_timing = record {
+  slot = λ b. b;
+  genesis = 0;
+  genesis_slot = refl;
+  gst = 0;
+  Δ = 1;
+  approved = λ u c t. true;
+  holds = λ w u c t. true;
+  strong = λ w c t. true;
+  delivered = λ u w c t mu cu mw cw g a. refl;
+  authentic = λ u w c t mu cu h. refl;
+  approves_on = λ w c t mw cw h. refl;
+  strong_on = λ w c t mw cw h. refl;
+  strong_needs = λ w c t mw cw s. omega;
+}
+
+-- Window 1 is slots 4 to 7; its blocks are numbered by their slots, built on the genesis block.
+unfoldable pub steady_window : Window [ steady ] steady_timing 1
+unfolding steady_timing
+steady_window = record {
+  leader = steady;
+  leader_in = here;
+  leader_correct = refl;
+  block = λ i. i;
+  parent = 0;
+  Δblock = 1;
+  Δtimeout = 4;
+  margin = omega;
+  Δblock_pos = omega;
+  set = λ w. 0;
+  set_ready = λ w m c. (0, (inr refl, omega, λ i lo hi. refl));
+  set_first = λ w b t m c r. omega;
+  leader_parent = (inr refl, omega, λ i lo hi. refl);
+  received = λ w i. 0;
+  rotor = λ w i m c ins. omega;
+  first = λ w i. notarizes i;
+  step = λ w i. i;
+  at = λ w n. 0;
+  at_mono = λ w n n' m c le. omega;
+  valid = λ w i y m c ins e. std.Path.sym (notarized_same i y e);
+  chain = λ w i m c ins lt e. refl;
+  notar_by = λ w i T m c ins r cond. (inl refl, omega);
+  skip_cause = λ w i m c ins e. absurd (notarizes_not_skips i e);
+  fast_final = λ w i. true;
+  fast_on = λ w i m c h. refl;
+}
+
+pub steady_assumption : Assumption1 [ steady ]
+unfolding byzantine total steady
+steady_assumption = omega
+
+-- So `correct_leader_finalizes` applies: the validator fast-finalizes the block of slot 5.
+pub steady_finalizes : steady_window.fast_final steady 5 ≡ true
+unfolding steady_timing steady_window
+steady_finalizes =
+    (correct_leader_finalizes [ steady ] steady_timing 1 steady_window steady_assumption
+      (λ w m c. omega) 5 (omega, omega) steady here refl).1

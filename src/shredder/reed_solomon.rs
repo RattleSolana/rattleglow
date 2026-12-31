@@ -91,15 +91,21 @@ impl ReedSolomonCoder {
         }
 
         // determine padding length & configure encoder for shred length
-        let padding_bytes = 2 * DATA_SHREDS - payload.len() % (2 * DATA_SHREDS);
-        let shred_bytes = (payload.len() + padding_bytes).div_ceil(DATA_SHREDS);
+        // NOTE: The payload is bounded by the slice size, so none of this overflows.
+        let padding_bytes = (2 * DATA_SHREDS).saturating_sub(payload.len() % (2 * DATA_SHREDS));
+        let shred_bytes = payload
+            .len()
+            .saturating_add(padding_bytes)
+            .div_ceil(DATA_SHREDS);
         self.encoder
             .reset(DATA_SHREDS, self.num_coding, shred_bytes)
             .expect("shred size with padding should be supported");
 
         // add padding to last shreds
         let last_shreds_bytes = (2 * DATA_SHREDS).next_multiple_of(shred_bytes);
-        let boundary = payload.len() - (last_shreds_bytes - padding_bytes);
+        let boundary = payload
+            .len()
+            .saturating_sub(last_shreds_bytes.saturating_sub(padding_bytes));
         let mut last_shreds = Vec::with_capacity(last_shreds_bytes);
         last_shreds.extend_from_slice(&payload[boundary..]);
         last_shreds.push(0x80);
@@ -180,7 +186,9 @@ impl ReedSolomonCoder {
                     .restored_original(i)
                     .expect("all non-existing data shreds are restored"),
             };
-            if restored_payload.len() + shred_data.len() > MAX_DATA_PER_SLICE_AFTER_PADDING {
+            if restored_payload.len().saturating_add(shred_data.len())
+                > MAX_DATA_PER_SLICE_AFTER_PADDING
+            {
                 return Err(ReedSolomonDeshredError::TooMuchData);
             }
             restored_payload.extend_from_slice(shred_data);
@@ -193,7 +201,7 @@ impl ReedSolomonCoder {
             .rev()
             .take_while(|b| **b == 0)
             .count()
-            + 1;
+            .saturating_add(1);
         let Some(marker_idx) = restored_payload.len().checked_sub(padding_bytes) else {
             return Err(ReedSolomonDeshredError::InvalidPadding);
         };
@@ -236,7 +244,6 @@ mod tests {
 
     use super::*;
     use crate::Slot;
-    use crate::crypto::signature::SecretKey;
     use crate::shredder::{ValidatedShred, data_and_coding_to_output_shreds};
     use crate::types::slice::create_slice_with_invalid_txs;
     use crate::types::{SliceHeader, SliceIndex};
@@ -289,8 +296,7 @@ mod tests {
         let (header, payload) = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE).deconstruct();
         let mut rs = ReedSolomonCoder::new(TOTAL_SHREDS - DATA_SHREDS);
         let shreds = rs.shred(&payload.to_bytes()).unwrap();
-        let sk = SecretKey::new(&mut rand::rng());
-        let mut shreds = data_and_coding_to_output_shreds(header, shreds, &sk).map(Some);
+        let mut shreds = data_and_coding_to_output_shreds(header, shreds).map(Some);
         for shred in shreds.iter_mut().skip(DATA_SHREDS - 1) {
             *shred = None;
         }
@@ -313,8 +319,7 @@ mod tests {
             data: vec![vec![0u8; MAX_DATA_PER_SHRED]; DATA_SHREDS],
             coding: vec![vec![0u8; MAX_DATA_PER_SHRED]; TOTAL_SHREDS - DATA_SHREDS],
         };
-        let sk = SecretKey::new(&mut rand::rng());
-        let mut shreds = data_and_coding_to_output_shreds(header, raw, &sk).map(Some);
+        let mut shreds = data_and_coding_to_output_shreds(header, raw).map(Some);
         for shred in shreds.iter_mut().skip(DATA_SHREDS) {
             *shred = None;
         }
@@ -339,8 +344,7 @@ mod tests {
             data: vec![vec![0u8; MAX_DATA_PER_SHRED - 1]; DATA_SHREDS],
             coding: vec![vec![0u8; MAX_DATA_PER_SHRED - 1]; TOTAL_SHREDS - DATA_SHREDS],
         };
-        let sk = SecretKey::new(&mut rand::rng());
-        let shreds = data_and_coding_to_output_shreds(header, raw, &sk).map(Some);
+        let shreds = data_and_coding_to_output_shreds(header, raw).map(Some);
         assert!(
             ValidatedShreds::try_new(&shreds, DATA_SHREDS, TOTAL_SHREDS - DATA_SHREDS).is_none()
         );
@@ -360,8 +364,7 @@ mod tests {
         header: SliceHeader,
         shreds: RawShreds,
     ) -> [Option<ValidatedShred>; TOTAL_SHREDS] {
-        let sk = SecretKey::new(&mut rand::rng());
-        let mut shreds = data_and_coding_to_output_shreds(header, shreds, &sk).map(Some);
+        let mut shreds = data_and_coding_to_output_shreds(header, shreds).map(Some);
         for shred in shreds.iter_mut().skip(TOTAL_SHREDS - DATA_SHREDS) {
             *shred = None;
         }

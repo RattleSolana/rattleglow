@@ -1,0 +1,70 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant across one change of one slot, in the crate's terms: what `state_mut` lends,
+-- with or without a vote cast.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use entries, lookup, seen
+from Rattle.votor.crate.proofs.Maps use eqb_same
+from Rattle.votor.specs use Excuse, Inv, Kept, Lent, at, slot_view, view, view_at
+from Rattle.votor.types use SlotState, VotorCore
+from RattleGenerated.Prelude use Option, Some, ◌∷◌
+from RattleOwnership.References use MutValue, RefValue
+from native.Bool use eqb
+from std.Bool use false
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use std.Option as so
+from votor_logic.History use History, Step
+from votor_logic.State use
+    Change, Misses, Next, excuses, inv_at, inv_change, inv_next, slot_change, slot_next
+
+-- The other slots are as they were.
+pub lent_other : (c c' : VotorCore) (s : ℕ) (lent : MutValue SlotState)
+    → Lent c c' s lent
+    → (t : ℕ)
+    → eqb t s ≡ false
+    → (view c').slot t ≡ (view c).slot t
+lent_other c c' s lent l t q = rw (l.2 t, q) refl
+
+-- The lent slot is the one that the votor keeps now.
+pub lent_here : (c c' : VotorCore) (s : ℕ) (lent : MutValue SlotState)
+    → Lent c c' s lent
+    → (view c').slot s ≡ so.some (slot_view lent.new)
+lent_here c c' s lent l = rw (l.2 s, eqb_same s) refl
+
+-- A slot that `get` found.
+pub found : {A : Type 0} (r : Option (RefValue A)) (f : RefValue A) (l : so.Option A)
+    → r ≡ Some f
+    → seen r ≡ l
+    → l ≡ so.some f.now
+found r f l is q = sym q ∙ ap seen is
+
+-- A change of one slot, with a vote cast.
+pub step_slot : (c c' : VotorCore) (h : History) (x : Step) (e e' : Excuse) (s : ℕ)
+    (lent : MutValue SlotState)
+    → Inv c h e
+    → votor_logic.History.valid (x ∷ h) ≡ std.Bool.true
+    → Lent c c' s lent
+    → Kept c s
+    → ((t : ℕ) → eqb t s ≡ false → Misses x t)
+    → ((t : ℕ) → eqb t s ≡ false → excuses e t ≡ excuses e' t)
+    → Next h e e' s (slot_view lent.old) (slot_view lent.new) x
+    → Inv c' (x ∷ h) e'
+step_slot c c' h x e e' s lent i v l k misses excused n =
+    let ok : votor_logic.State.SlotOk h e s (slot_view lent.old) = rw l.1 (inv_at (view c) h e s i k) in
+    inv_next (view c) (view c') h x e e' s i v (rw l.0 omega) (lent_other c c' s lent l) misses excused
+      (rw (lent_here c c' s lent l) (slot_next h e e' s (slot_view lent.old) (slot_view lent.new) x ok n))
+
+-- A change of one slot, with no vote.
+pub change_slot : (c c' : VotorCore) (h : History) (e e' : Excuse) (s : ℕ) (lent : MutValue SlotState)
+    → Inv c h e
+    → Lent c c' s lent
+    → Kept c s
+    → ((t : ℕ) → eqb t s ≡ false → excuses e t ≡ excuses e' t)
+    → Change h e e' s (slot_view lent.old) (slot_view lent.new)
+    → Inv c' h e'
+change_slot c c' h e e' s lent i l k excused n =
+    let ok : votor_logic.State.SlotOk h e s (slot_view lent.old) = rw l.1 (inv_at (view c) h e s i k) in
+    inv_change (view c) (view c') h e e' s i (rw l.0 omega) (lent_other c c' s lent l) excused
+      (rw (lent_here c c' s lent l) (slot_change h e e' s (slot_view lent.old) (slot_view lent.new) ok n))

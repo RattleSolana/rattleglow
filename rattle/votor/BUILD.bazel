@@ -1,0 +1,19 @@
+# Copyright (c) Rattleglow contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:proofs.bzl", "rattle_logic")
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The rules of `logic/`, which the contracts cite.
+rattle_logic(
+    name = "rules",
+    libraries = {"//logic": "votor_logic"},
+    visibility = ["//:__subpackages__"],
+)
+
+# Votor's decision core.
+rattle_library(
+    name = "votor",
+    logic = ":rules",
+    deps = ["@rattle//library/std"],
+)

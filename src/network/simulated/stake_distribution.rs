@@ -26,7 +26,7 @@ use log::{info, warn};
 use serde::Deserialize;
 
 use super::ping_data::{PingServer, coordinates_for_city, find_closest_ping_server, get_ping};
-use crate::crypto::aggsig;
+use crate::crypto::relay::RelayPublicKey;
 use crate::crypto::signature::SecretKey;
 use crate::network::dontcare_sockaddr;
 use crate::{Stake, ValidatorIndex, ValidatorInfo};
@@ -208,12 +208,11 @@ pub fn validators_from_validator_data(
         if let Some(stake) = v.active_stake() {
             let id = ValidatorIndex::new(validators.len() as u64);
             let sk = SecretKey::new(&mut rand::rng());
-            let voting_sk = aggsig::SecretKey::new(&mut rand::rng());
             validators.push(ValidatorInfo {
                 id,
                 stake,
                 pubkey: sk.to_pk(),
-                voting_pubkey: voting_sk.to_pk(),
+                relay_key: RelayPublicKey::unused(),
                 all2all_address: dontcare_sockaddr(),
                 disseminator_address: dontcare_sockaddr(),
                 repair_requester_address: dontcare_sockaddr(),
@@ -240,13 +239,12 @@ pub fn validators_from_validator_data(
         let ping_server = find_closest_ping_server(parse(lat), parse(lon));
         stake_with_ping_server += stake;
         let sk = SecretKey::new(&mut rand::rng());
-        let voting_sk = aggsig::SecretKey::new(&mut rand::rng());
         validators_with_ping_data.push((
             ValidatorInfo {
                 id: ValidatorIndex::new(validators_with_ping_data.len() as u64),
                 stake,
                 pubkey: sk.to_pk(),
-                voting_pubkey: voting_sk.to_pk(),
+                relay_key: RelayPublicKey::unused(),
                 all2all_address: dontcare_sockaddr(),
                 disseminator_address: dontcare_sockaddr(),
                 repair_requester_address: dontcare_sockaddr(),
@@ -292,6 +290,10 @@ pub fn validators_from_validator_data(
 /// The input `hubs` contains a list of (city, fraction of total stake).
 /// Each city has to be in the ping dataset, i.e. supported by [`coordinates_for_city`].
 /// Outputs a stake distribution in the same data format as [`VALIDATOR_DATA`].
+///
+/// # Panics
+///
+/// Panics if a city is not in the ping dataset.
 #[must_use]
 pub fn hub_validator_data(hubs: Vec<(String, f64)>) -> Vec<ValidatorData> {
     let mut validators = Vec::new();

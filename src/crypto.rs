@@ -6,15 +6,14 @@
 //! This module contains any cryptographic primitives used by the library.
 //! These are mostly wrappers around existing libraries.
 
-pub mod aggsig;
 pub mod ax;
 pub(crate) mod cipher;
 pub mod hash;
 pub mod merkle;
+pub mod relay;
 pub mod signature;
 pub mod wots;
 
-pub use self::aggsig::{AggregateSignature, IndividualSignature};
 pub use self::hash::{Hash, ShortHash, hash};
 pub use self::merkle::MerkleTree;
 pub use self::signature::Signature;

@@ -1,6 +1,13 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Routing of packets between simulated nodes with virtual latencies.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "simulated network for tests and simulations"
+)]
+
 use std::collections::{BinaryHeap, HashMap};
 use std::marker::PhantomData;
 use std::sync::Arc;

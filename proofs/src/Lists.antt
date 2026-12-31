@@ -1,0 +1,157 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Membership, distinct elements and the pigeonhole principle, for lists of numbers.
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `x` is an element of the list.
+abbrev pub Elem : {A : Type 0} → A → List A → Type 0
+Elem x [] = ⊥
+Elem x (y ∷ ys) = (x ≡ y) ⊎ Elem x ys
+
+-- No element appears twice.
+abbrev pub Distinct : List ℕ → Type 0
+Distinct [] = Unit {0}
+Distinct (x ∷ xs) = (Elem x xs → ⊥) × Distinct xs
+
+-- Every element of `xs` is one of `ys`.
+abbrev pub Sub : List ℕ → List ℕ → Type 0
+Sub xs ys = (x : ℕ) → Elem x xs → Elem x ys
+
+pub elem-append : (x : ℕ) (xs ys : List ℕ) → Elem x (xs ++ ys) → Elem x xs ⊎ Elem x ys
+elem-append x [] ys m = inr m
+elem-append x (y ∷ xs) ys m = elim m [
+  | inl q ↦ inl (inl q)
+  | inr m' ↦ elim (elem-append x xs ys m') [ inl a ↦ inl (inr a) | inr b ↦ inr b ]
+]
+
+-- Adding an element that isn't there keeps the elements distinct.
+pub distinct-snoc : (xs : List ℕ) (h : ℕ) → Distinct xs → (Elem h xs → ⊥) → Distinct (xs ++ [ h ])
+distinct-snoc [] h d n = (λ m. m, tt)
+distinct-snoc (x ∷ xs) h d n =
+    (λ m. elim (elem-append x xs [ h ] m) [
+      | inl a ↦ d.0 a
+      | inr b ↦ elim b [ inl q ↦ n (inl (sym q)) | inr z ↦ z ]
+    ],
+      distinct-snoc xs h d.1 λ m. n (inr m))
+
+pub sub-snoc : (xs ys : List ℕ) (h : ℕ) → Sub xs ys → Elem h ys → Sub (xs ++ [ h ]) ys
+sub-snoc xs ys h s e x m = elim (elem-append x xs [ h ] m) [
+  | inl a ↦ s x a
+  | inr b ↦ elim b [ inl q ↦ subst (λ y. Elem y ys) (sym q) e | inr z ↦ absurd z ]
+]
+
+-- `ys` without the first `x` in it.
+unfoldable pub remove : ℕ → List ℕ → List ℕ
+remove x [] = []
+remove x (y ∷ ys) = cond (eqb y x) ys (y ∷ remove x ys)
+
+pub remove-length : (x : ℕ) (ys : List ℕ) → Elem x ys → suc (length (remove x ys)) ≡ length ys
+unfolding remove
+remove-length x [] m = absurd m
+remove-length x (y ∷ ys) m = go (remove-length x ys) (eqb y x) refl
+  where
+    go :
+        (Elem x ys → suc (length (remove x ys)) ≡ length ys)
+        → (b : Bool) → eqb y x ≡ b
+        → suc (length (cond b ys (y ∷ remove x ys))) ≡ suc (length ys)
+    go ih true q = refl
+    go ih false q = elim m [
+      | inl p ↦ absurd ((eqb-eq-false_iff y x).0 q (sym p))
+      | inr m' ↦ ap suc (ih m')
+    ]
+
+pub remove-keeps : (x z : ℕ) (ys : List ℕ) → Elem z ys → (z ≡ x → ⊥) → Elem z (remove x ys)
+unfolding remove
+remove-keeps x z [] m n = absurd m
+remove-keeps x z (y ∷ ys) m n = go (λ m'. remove-keeps x z ys m' n) (eqb y x) refl
+  where
+    go :
+        (Elem z ys → Elem z (remove x ys))
+        → (b : Bool) → eqb y x ≡ b
+        → Elem z (cond b ys (y ∷ remove x ys))
+    go ih true q = elim m [ inl p ↦ absurd (n (p ∙ (eqb-eq-true_iff y x).0 q)) | inr m' ↦ m' ]
+    go ih false q = elim m [ inl p ↦ inl p | inr m' ↦ inr (ih m') ]
+
+-- The pigeonhole principle: distinct elements, all from `ys`, are at most as many as `ys`.
+pub pigeonhole : (xs ys : List ℕ) → Distinct xs → Sub xs ys → length xs ≤ length ys
+pigeonhole [] ys d s = omega
+pigeonhole (x ∷ xs) ys d s =
+    let ih =
+      pigeonhole xs (remove x ys) d.1
+        λ z m. remove-keeps x z ys (s z (inr m)) λ p. d.0 (subst (λ y. Elem y xs) p m) in
+    omega (ih, remove-length x ys (s x (inl refl)))
+
+-- Whether `x` is an element of the list.
+unfoldable pub mem : ℕ → List ℕ → Bool
+mem x [] = false
+mem x (y ∷ ys) = cond (eqb x y) true (mem x ys)
+
+pub mem-true : (x : ℕ) (ys : List ℕ) → mem x ys ≡ true → Elem x ys
+unfolding mem
+mem-true x [] e = absurd (std.Bool.false≢true e)
+mem-true x (y ∷ ys) e = go (mem-true x ys) (eqb x y) refl e
+  where
+    go :
+        (mem x ys ≡ true → Elem x ys)
+        → (c : Bool) → eqb x y ≡ c
+        → cond c true (mem x ys) ≡ true
+        → (x ≡ y) ⊎ Elem x ys
+    go ih true q e' = inl ((eqb-eq-true_iff x y).0 q)
+    go ih false q e' = inr (ih e')
+
+pub mem-false : (x : ℕ) (ys : List ℕ) → mem x ys ≡ false → Elem x ys → ⊥
+unfolding mem
+mem-false x [] e m = m
+mem-false x (y ∷ ys) e m = go (mem-false x ys) (eqb x y) refl e
+  where
+    go :
+        (mem x ys ≡ false → Elem x ys → ⊥)
+        → (c : Bool) → eqb x y ≡ c
+        → cond c true (mem x ys) ≡ false
+        → ⊥
+    go ih true q e' = absurd (std.Bool.true≢false e')
+    go ih false q e' = elim m [
+      | inl p ↦ std.Bool.true≢false (sym ((eqb-eq-true_iff x y).1 p) ∙ q)
+      | inr m' ↦ ih e' m'
+    ]
+
+-- The distinct values `f a` of the elements `a` of a list that pass `p`.
+abbrev pub Values : {A : Type 0} → (A → ℕ) → (A → Bool) → List A → Type 0
+Values f p xs =
+    (B : List ℕ) × Distinct B
+    × ((a : _) → Elem a xs → p a ≡ true → Elem (f a) B)
+    × ((x : ℕ) → Elem x B → (a : _) × Elem a xs × (p a ≡ true) × (f a ≡ x))
+
+pub values : {A : Type 0} (f : A → ℕ) (p : A → Bool) (xs : List A) → Values f p xs
+values f p [] = ([], tt, λ a m e. m, λ x m. absurd m)
+values f p (y ∷ ys) = go (values f p ys) (p y) refl
+  where
+    go : Values f p ys → (c : Bool) → p y ≡ c → Values f p (y ∷ ys)
+    go r false q = (r.0, r.1,
+        λ a m e. elim m [
+          | inl s ↦ absurd (std.Bool.true≢false (sym e ∙ ap p s ∙ q))
+          | inr m' ↦ r.2 a m' e
+        ],
+        λ x m. let w = r.3 x m in (w.0, inr w.1, w.2, w.3))
+    go r true q = add (mem (f y) r.0) refl
+      where
+        add : (c : Bool) → mem (f y) r.0 ≡ c → Values f p (y ∷ ys)
+        add true k = (r.0, r.1,
+            λ a m e. elim m [
+              | inl s ↦ subst (λ z. Elem (f z) r.0) (sym s) (mem-true (f y) r.0 k)
+              | inr m' ↦ r.2 a m' e
+            ],
+            λ x m. let w = r.3 x m in (w.0, inr w.1, w.2, w.3))
+        add false k = (f y ∷ r.0, (mem-false (f y) r.0 k, r.1),
+            λ a m e. elim m [ inl s ↦ inl (ap f s) | inr m' ↦ inr (r.2 a m' e) ],
+            λ x m. elim m [
+              | inl s ↦ (y, inl refl, q, sym s)
+              | inr m' ↦ let w = r.3 x m' in (w.0, inr w.1, w.2, w.3)
+            ])

@@ -15,6 +15,11 @@
 //! - rainbow tables / pre-calculation attacks
 //! - ambiguity between leaf and inner nodes with unknown tree height
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "indices bounded by the size of the tree"
+)]
+
 use std::marker::PhantomData;
 
 use derive_more::{From, Into};
@@ -163,6 +168,7 @@ pub trait MerkleLeaf: AsRef<[u8]> {}
 
 /// Trait for the root of a Merkle tree.
 pub trait MerkleRoot: From<Hash> {
+    /// Returns the root as a plain hash.
     fn as_hash(&self) -> &Hash;
 }
 
@@ -177,6 +183,7 @@ impl MerkleRoot for Hash {
 }
 impl MerkleProof for Vec<Hash> {}
 
+/// Root of the Merkle tree over the shreds of one slice.
 #[repr(transparent)]
 #[derive(
     Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, From, Into, SchemaRead, SchemaWrite,
@@ -194,6 +201,7 @@ impl AsRef<[u8]> for SliceRoot {
     }
 }
 
+/// Proof that a shred is in the Merkle tree of its slice.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq, From, Into, SchemaRead, SchemaWrite)]
 pub struct SliceProof(Vec<Hash>);
@@ -205,6 +213,7 @@ impl AsRef<[Hash]> for SliceProof {
     }
 }
 
+/// Root of the Merkle tree over the slice roots of one block, which is the block's hash.
 #[repr(transparent)]
 #[derive(
     Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, From, Into, SchemaRead, SchemaWrite,
@@ -217,6 +226,12 @@ impl MerkleRoot for DoubleMerkleRoot {
 }
 
 impl DoubleMerkleRoot {
+    /// Returns the 32 bytes of this root, as signed in Ax signatures.
+    #[must_use]
+    pub const fn to_bytes(&self) -> [u8; 32] {
+        self.0.0
+    }
+
     /// Returns a short hex representation of the first 4 bytes, for use in logging.
     ///
     /// The returned value implements [`Display`](std::fmt::Display)
@@ -232,10 +247,13 @@ impl DoubleMerkleRoot {
     }
 }
 
+/// Proof that a slice root is in the Merkle tree of its block.
 #[repr(transparent)]
 #[derive(Clone, Debug, PartialEq, Eq, From, Into, SchemaRead, SchemaWrite)]
 pub struct DoubleMerkleProof(Vec<Hash>);
 impl MerkleProof for DoubleMerkleProof {}
+
+/// Hash of a block: the root of its double-Merkle tree.
 pub type BlockHash = DoubleMerkleRoot;
 
 impl AsRef<[Hash]> for DoubleMerkleProof {
@@ -253,7 +271,8 @@ pub type PlainMerkleTree = MerkleTree<Vec<u8>, Hash, Vec<Hash>>;
 /// Per-slice Merkle tree for use in Rotor.
 ///
 /// The leaves of this tree are shreds within a single slice of a block.
-/// The root of this tree is signed by the leader and included in each shred, together with a proof.
+/// The root of this tree is included in each shred, together with a proof, and the block
+/// hash commits to it.
 pub type SliceMerkleTree = MerkleTree<Vec<u8>, SliceRoot, SliceProof>;
 
 /// Alpenglow's double-Merkle tree.
@@ -278,6 +297,10 @@ impl<Leaf: MerkleLeaf, Root: MerkleRoot, Proof: MerkleProof> MerkleTree<Leaf, Ro
     /// This will always create a perfect binary tree (filling with empty leaves as necessary).
     /// If you want to create a tree with more than half of the leaves empty,
     /// you have to explicitly pass in empty leaves as part of `data`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data` is empty.
     pub fn new<'a>(data: impl IntoIterator<Item = &'a Leaf>) -> Self
     where
         Leaf: 'a,
@@ -344,9 +367,19 @@ impl<Leaf: MerkleLeaf, Root: MerkleRoot, Proof: MerkleProof> MerkleTree<Leaf, Ro
         self.levels.len() - 1
     }
 
+    /// Gives the number of leaves the tree was created from.
+    #[must_use]
+    pub fn num_leaves(&self) -> usize {
+        self.levels[0].1 as usize
+    }
+
     /// Generates a proof of membership for the element at the given `index`.
     ///
     /// The proof is the Merkle path from the leaf to the root.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is not less than [`Self::num_leaves`].
     #[must_use]
     pub fn create_proof(&self, index: usize) -> Proof {
         assert!(index < 1 << self.height());

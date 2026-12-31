@@ -56,7 +56,7 @@ fn build_workload(num_validators: u64) -> Workload {
             2 => Vote::new_skip(slot, sk, v),
             _ => Vote::new_notar_fallback(slot, hash_b.clone(), sk, v),
         };
-        votes.push((vote, Stake::new(1)));
+        votes.push((vote.expect("fresh signer signs"), Stake::new(1)));
     }
 
     Workload {

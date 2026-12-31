@@ -1,0 +1,15 @@
+# Copyright (c) Rattleglow contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Reads verification cases and writes the Rattle verifier's answers, for the differential test
+# in src/crypto/ax/rattle_tests.rs. It reads and prints, so only its safety is in scope.
+rattle_binary(
+    name = "replay",
+    proved = False,
+    deps = [
+        "//:ax",
+        "@rattle//library/std",
+    ],
+)

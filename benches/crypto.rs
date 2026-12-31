@@ -1,10 +1,10 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#![expect(clippy::unwrap_used, reason = "benchmarks panic on setup failure")]
+//! Benchmarks of hashing, Merkle trees, Ed25519 and WOTS-TS.
 
 use alpenglow::crypto::merkle::{SliceMerkleTree, SliceProof};
-use alpenglow::crypto::{IndividualSignature, Signature, aggsig, hash, signature, wots};
+use alpenglow::crypto::{Signature, hash, signature, wots};
 use alpenglow::shredder::{MAX_DATA_PER_SHRED, MAX_DATA_PER_SLICE};
 use divan::counter::{BytesCount, ItemsCount};
 use rand::prelude::*;
@@ -104,94 +104,6 @@ fn verify_ed25519(bencher: divan::Bencher) {
         })
         .bench_values(
             |(sig, bytes, pk): (Signature, [u8; 128], signature::PublicKey)| {
-                sig.verify_bytes(&bytes, &pk)
-            },
-        );
-}
-
-#[divan::bench(consts = [100, 1000, 10_000])]
-fn aggregate_bls<const N: usize>(bencher: divan::Bencher) {
-    bencher
-        .counter(ItemsCount::new(1_usize))
-        .with_inputs(|| {
-            let mut rng = rand::rng();
-            let mut bytes = [0; 128];
-            let mut pks = Vec::new();
-            for _ in 0..N {
-                rng.fill_bytes(&mut bytes);
-                let sk = blst::min_pk::SecretKey::key_gen(&bytes, &[]).unwrap();
-                pks.push(sk.sk_to_pk());
-            }
-            pks
-        })
-        .bench_values(|pks: Vec<blst::min_pk::PublicKey>| {
-            let pk_refs: Vec<_> = pks.iter().collect();
-            blst::min_pk::AggregatePublicKey::aggregate(&pk_refs, false)
-        });
-}
-
-#[divan::bench]
-fn compress_bls(bencher: divan::Bencher) {
-    bencher
-        .counter(ItemsCount::new(1_usize))
-        .with_inputs(|| {
-            let mut rng = rand::rng();
-            let mut ikm = [0; 32];
-            let mut msg = [0; 32];
-            rng.fill_bytes(&mut ikm);
-            rng.fill_bytes(&mut msg);
-            let sk = blst::min_sig::SecretKey::key_gen(&ikm, &[]).unwrap();
-            sk.sign(&msg, &[], &[])
-        })
-        .bench_values(|sig: blst::min_sig::Signature| sig.compress());
-}
-
-#[divan::bench]
-fn uncompress_bls(bencher: divan::Bencher) {
-    bencher
-        .counter(ItemsCount::new(1_usize))
-        .with_inputs(|| {
-            let mut rng = rand::rng();
-            let mut ikm = [0; 32];
-            let mut msg = [0; 32];
-            rng.fill_bytes(&mut ikm);
-            rng.fill_bytes(&mut msg);
-            let sk = blst::min_sig::SecretKey::key_gen(&ikm, &[]).unwrap();
-            let sig = sk.sign(&msg, &[], &[]);
-            sig.compress()
-        })
-        .bench_values(|comp: [u8; 48]| blst::min_sig::Signature::uncompress(&comp));
-}
-
-#[divan::bench]
-fn sign_bls(bencher: divan::Bencher) {
-    bencher
-        .counter(ItemsCount::new(1_usize))
-        .with_inputs(|| {
-            let mut rng = rand::rng();
-            let mut bytes = [0; 128];
-            rng.fill_bytes(&mut bytes);
-            let sk = aggsig::SecretKey::new(&mut rng);
-            (sk, bytes)
-        })
-        .bench_values(|(sk, bytes): (aggsig::SecretKey, [u8; 128])| {
-            let _ = sk.sign_bytes(&bytes);
-        });
-}
-
-#[divan::bench]
-fn verify_bls(bencher: divan::Bencher) {
-    bencher
-        .counter(ItemsCount::new(1_usize))
-        .with_inputs(|| {
-            let mut rng = rand::rng();
-            let mut bytes = [0; 128];
-            rng.fill_bytes(&mut bytes);
-            let sk = aggsig::SecretKey::new(&mut rng);
-            (sk.sign_bytes(&bytes), bytes, sk.to_pk())
-        })
-        .bench_values(
-            |(sig, bytes, pk): (IndividualSignature, [u8; 128], aggsig::PublicKey)| {
                 sig.verify_bytes(&bytes, &pk)
             },
         );

@@ -39,6 +39,11 @@
 //! sudo cpupower frequency-set -g performance   # Linux
 //! ```
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "benchmarks compute sizes from their own constants"
+)]
+
 use std::net::SocketAddr;
 
 use alpenglow::network::{Network, NetworkMessageConfig, UdpNetwork, localhost_ip_sockaddr};

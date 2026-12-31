@@ -1,0 +1,137 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `contains` on the set of ready parents says.
+from RattleGenerated.Prelude use ThisTarget
+mod Ready ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ◌<◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, nat_cmp
+from Rattle.std.specs.Collections.BTree use altered, is_some, keyed, lookup, pick, put
+from Rattle.votor.crate.proofs.Maps use eqb_same, nat_cmp_cases
+from Rattle.votor.specs use listed
+from RattleGenerated.Prelude use List, [], ◌∷◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from votor_logic.Final use or_true_right
+from votor_logic.FirstRound use and_true
+
+from Rattle.core.crate.impls.Containers use cmp-impl-Ord-for-A-cmp
+from Rattle.std.contracts use borrow-impl-Borrow-q-T-for-T-members
+from Rattle.std.specs.Collections.Query use against
+from Rattle.votor.contracts use
+    BlockId-Value, BlockId-impl-Eq-members, BlockId-impl-Ord-members, BlockId-impl-PartialEq-members,
+    BlockId-impl-PartialOrd-members
+
+less_equal : Less ≡ Equal → ⊥
+less_equal e = std.Bool.true≢false (std.Path.ap (λ o. Rattle.core.specs.Traits.Cmp.is_eq o) (sym e))
+
+greater_equal : Greater ≡ Equal → ⊥
+greater_equal e = std.Bool.true≢false (std.Path.ap (λ o. Rattle.core.specs.Traits.Cmp.is_eq o) (sym e))
+
+-- The query that `contains(&p)` makes.
+abbrev pub query {𝓁} : BlockId-Value → BlockId-Value → Rattle.core.specs.Traits.Cmp.Ordering
+query p = against
+    (cmp-impl-Ord-for-A-cmp BlockId-Value (BlockId-impl-PartialEq-members {𝓁}) (BlockId-impl-Eq-members {𝓁})
+      (BlockId-impl-PartialOrd-members {𝓁}) (BlockId-impl-Ord-members {𝓁}))
+    (borrow-impl-Borrow-q-T-for-T-members {𝓁} BlockId-Value).borrowed record { now = p }
+
+-- Two blocks that compare equal have one slot and one hash.
+query_equal {𝓁} : (p k : BlockId-Value) → query {𝓁} p k ≡ Equal → (p.slot ≡ k.slot) × (p.hash ≡ k.hash)
+query_equal p k e =
+    let full : and_then (nat_cmp p.slot k.slot) (and_then (nat_cmp p.hash k.hash) Equal) ≡ Equal = e in
+    by (nat_cmp_cases p.slot k.slot) (nat_cmp_cases p.hash k.hash) full
+  where
+    by : ((p.slot < k.slot) × (nat_cmp p.slot k.slot ≡ Less))
+          ⊎ ((p.slot ≡ k.slot) × (nat_cmp p.slot k.slot ≡ Equal))
+          ⊎ ((k.slot < p.slot) × (nat_cmp p.slot k.slot ≡ Greater))
+        → ((p.hash < k.hash) × (nat_cmp p.hash k.hash ≡ Less))
+          ⊎ ((p.hash ≡ k.hash) × (nat_cmp p.hash k.hash ≡ Equal))
+          ⊎ ((k.hash < p.hash) × (nat_cmp p.hash k.hash ≡ Greater))
+        → and_then (nat_cmp p.slot k.slot) (and_then (nat_cmp p.hash k.hash) Equal) ≡ Equal
+        → (p.slot ≡ k.slot) × (p.hash ≡ k.hash)
+    by (inl a) b full =
+        absurd (less_equal (sym (ap (λ x. and_then x (and_then (nat_cmp p.hash k.hash) Equal)) a.1) ∙ full))
+    by (inr (inr a)) b full =
+        absurd (greater_equal (sym (ap (λ x. and_then x (and_then (nat_cmp p.hash k.hash) Equal)) a.1) ∙ full))
+    by (inr (inl a)) (inl b) full =
+        let rest : and_then (nat_cmp p.hash k.hash) Equal ≡ Equal =
+          sym (ap (λ x. and_then x (and_then (nat_cmp p.hash k.hash) Equal)) a.1) ∙ full in
+        absurd (less_equal (sym (ap (λ x. and_then x Equal) b.1) ∙ rest))
+    by (inr (inl a)) (inr (inr b)) full =
+        let rest : and_then (nat_cmp p.hash k.hash) Equal ≡ Equal =
+          sym (ap (λ x. and_then x (and_then (nat_cmp p.hash k.hash) Equal)) a.1) ∙ full in
+        absurd (greater_equal (sym (ap (λ x. and_then x Equal) b.1) ∙ rest))
+    by (inr (inl a)) (inr (inl b)) full = (a.0, b.0)
+
+-- `contains(&p)` finds `p` among the keys.
+pub ready_of_has {𝓁} : {V : Type 0} (p : BlockId-Value) (l : List (BlockId-Value × V))
+    → is_some (lookup (query {𝓁} p) l) ≡ true
+    → listed p.slot p.hash l ≡ true
+ready_of_has p [] e = absurd (false≢true e)
+ready_of_has p (k ∷ rest) e = by (query {𝓁} p k.0) refl (ready_of_has p rest)
+  where
+    by : (o : Ordering)
+        → query {𝓁} p k.0 ≡ o
+        → (is_some (lookup (query {𝓁} p) rest) ≡ true → listed p.slot p.hash rest ≡ true)
+        → ((eqb k.0.slot p.slot && eqb k.0.hash p.hash) || listed p.slot p.hash rest) ≡ true
+    by Less q rec = absurd (false≢true (subst (λ x. is_some (pick x none (some k.1) (lookup (query {𝓁} p) rest)) ≡ true) q e))
+    by Equal q rec =
+        let same = query_equal {𝓁} p k.0 q in
+        rw (sym same.0, sym same.1, eqb_same p.slot, eqb_same p.hash) refl
+    by Greater q rec =
+        or_true_right _ _ (rec (subst (λ x. is_some (pick x none (some k.1) (lookup (query {𝓁} p) rest)) ≡ true) q e))
+
+or_cases : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or_cases true b e = inl refl
+or_cases false b e = inr e
+
+or_left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_left a b e = rw e refl
+
+-- An entry that names this block.
+names : (k : BlockId-Value) (ps pb : ℕ) → (eqb k.slot ps && eqb k.hash pb) ≡ true → (ps ≡ k.slot) × (pb ≡ k.hash)
+names k ps pb e =
+    let both = and_true (eqb k.slot ps) (eqb k.hash pb) e in
+    (sym ((eqb-eq-true_iff k.slot ps).0 both.0), sym ((eqb-eq-true_iff k.hash pb).0 both.1))
+
+-- After `insert(p)`, a block that is listed was listed before, or is `p`.
+pub listed_altered : {V : Type 0} (q : BlockId-Value → Ordering) (p : BlockId-Value) (v : V) (ps pb : ℕ)
+    (l : List (BlockId-Value × V))
+    → listed ps pb (altered q (some (p, v)) (some v) l) ≡ true
+    → (listed ps pb l ≡ true) ⊎ ((ps ≡ p.slot) × (pb ≡ p.hash))
+listed_altered q p v ps pb [] e =
+    elim (or_cases (eqb p.slot ps && eqb p.hash pb) false e) [
+      inl a ↦ inr (names p ps pb a)
+    | inr b ↦ absurd (false≢true b)
+    ]
+listed_altered q p v ps pb (first ∷ rest) e = by (q first.0) refl (listed_altered q p v ps pb rest)
+  where
+    by : (o : Ordering)
+        → q first.0 ≡ o
+        → (listed ps pb (altered q (some (p, v)) (some v) rest) ≡ true
+          → (listed ps pb rest ≡ true) ⊎ ((ps ≡ p.slot) × (pb ≡ p.hash)))
+        → (listed ps pb (first ∷ rest) ≡ true) ⊎ ((ps ≡ p.slot) × (pb ≡ p.hash))
+    by Less is rec =
+        let e' : ((eqb p.slot ps && eqb p.hash pb) || listed ps pb (first ∷ rest)) ≡ true =
+          subst (λ o. listed ps pb (pick o (put (some (p, v)) (first ∷ rest)) (put (keyed first.0 (some v)) rest)
+            (first ∷ altered q (some (p, v)) (some v) rest)) ≡ true) is e in
+        elim (or_cases _ _ e') [ inl a ↦ inr (names p ps pb a) | inr b ↦ inl b ]
+    by Equal is rec =
+        inl (subst (λ o. listed ps pb (pick o (put (some (p, v)) (first ∷ rest)) (put (keyed first.0 (some v)) rest)
+          (first ∷ altered q (some (p, v)) (some v) rest)) ≡ true) is e)
+    by Greater is rec =
+        let e' : ((eqb first.0.slot ps && eqb first.0.hash pb) || listed ps pb (altered q (some (p, v)) (some v) rest)) ≡ true =
+          subst (λ o. listed ps pb (pick o (put (some (p, v)) (first ∷ rest)) (put (keyed first.0 (some v)) rest)
+            (first ∷ altered q (some (p, v)) (some v) rest)) ≡ true) is e in
+        elim (or_cases _ _ e') [
+          inl a ↦ inl (or_left _ _ a)
+        | inr b ↦
+            elim (rec b) [
+              inl r ↦ inl (or_true_right _ _ r)
+            | inr same ↦ inr same
+            ]
+        ]

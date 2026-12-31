@@ -1,0 +1,1268 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemma 48 of the white paper (v1.2), and the steps of Lemmas 46 and 47 it uses, on one slot: a correct node casts at most
+-- three notar-fallback votes, and at most four blocks of a slot are notarized-fallback. These are
+-- the bounds behind the notar-fallback keys of `Keys`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from quantumglow.Keys use
+    Request, capacity, never_refused, notar_fallback_approval, notar_fallback_vote, refusals
+from quantumglow.Lists use Distinct, Elem, values
+from quantumglow.Stake use In, Validator, byzantine, stake_of, total
+from quantumglow.Sums use
+    bit, byzantine_parts_le, count, le_cond, restrict, stake_of_mono, stake_of_true, sum_split,
+    sum_tests, tests_le
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a validator signs in a slot: skip votes, notarization votes and notar-fallback votes.
+pub data Statement : Type 0 where
+  skip_st : Statement
+  notar_st : ℕ → Statement
+  notar_fallback_st : ℕ → Statement
+
+-- A first-round vote, as cast, or as a node counts it in its pool.
+pub data Vote : Type 0 where
+  abstains : Vote
+  skips : Vote
+  notarizes : ℕ → Vote
+
+abbrev pub is_skip : Vote → Bool
+is_skip abstains = false
+is_skip skips = true
+is_skip (notarizes x) = false
+
+abbrev pub is_notar : ℕ → Vote → Bool
+is_notar b abstains = false
+is_notar b skips = false
+is_notar b (notarizes x) = eqb x b
+
+abbrev pub Node : Type 0
+Node = Validator Statement
+
+-- The tests "votes to notarize b", for each `b` of a list, under a vote function.
+unfoldable pub notar_tests : (Node → Vote) → List ℕ → List (Node → Bool)
+notar_tests g [] = []
+notar_tests g (b ∷ bs) = (λ u. is_notar b (g u)) ∷ notar_tests g bs
+
+abbrev pub vote_tests : (Node → Vote) → List ℕ → List (Node → Bool)
+vote_tests g bs = (λ u. is_skip (g u)) ∷ notar_tests g bs
+
+-- How many blocks of the list a vote notarizes.
+unfoldable pub notar_count : List ℕ → Vote → ℕ
+notar_count [] f = 0
+notar_count (b ∷ bs) f = bit (is_notar b f) + notar_count bs f
+
+count_notar_tests :
+    (g : Node → Vote) (bs : List ℕ) (u : Node) → count (notar_tests g bs) u ≡ notar_count bs (g u)
+unfolding count notar_tests notar_count
+count_notar_tests g [] u = refl
+count_notar_tests g (b ∷ bs) u = ap (λ n. bit (is_notar b (g u)) + n) (count_notar_tests g bs u)
+
+notar_count_none :
+    (bs : List ℕ) (f : Vote) → ((b : ℕ) → is_notar b f ≡ false) → notar_count bs f ≡ 0
+unfolding notar_count
+notar_count_none [] f h = refl
+notar_count_none (b ∷ bs) f h = omega (one (is_notar b f) (h b), notar_count_none bs f h)
+  where
+    one : (c : Bool) → c ≡ false → bit c ≡ 0
+    one true e = absurd (std.Bool.true≢false e)
+    one false e = refl
+
+notar_count_absent : (x : ℕ) (bs : List ℕ) → (Elem x bs → ⊥) → notar_count bs (notarizes x) ≡ 0
+unfolding notar_count
+notar_count_absent x [] n = refl
+notar_count_absent x (b ∷ bs) n = omega (one (eqb x b) refl, notar_count_absent x bs λ m. n (inr m))
+  where
+    one : (c : Bool) → eqb x b ≡ c → bit c ≡ 0
+    one true e = absurd (n (inl ((eqb-eq-true_iff x b).0 e)))
+    one false e = refl
+
+notar_count_one : (x : ℕ) (bs : List ℕ) → Distinct bs → notar_count bs (notarizes x) ≤ 1
+unfolding notar_count
+notar_count_one x [] d = omega
+notar_count_one x (b ∷ bs) d = go (eqb x b) refl (notar_count_one x bs d.1)
+  where
+    go : (c : Bool)
+        → eqb x b ≡ c
+        → notar_count bs (notarizes x) ≤ 1
+        → bit c + notar_count bs (notarizes x) ≤ 1
+    go true e ih =
+        omega
+          (notar_count_absent x bs λ m. d.0 (subst (λ y. Elem y bs) ((eqb-eq-true_iff x b).0 e) m))
+    go false e ih = omega
+
+-- A vote is a skip or a notarization of at most one of distinct blocks.
+pub vote_count : (bs : List ℕ) → Distinct bs → (f : Vote) → bit (is_skip f) + notar_count bs f ≤ 1
+vote_count bs d abstains = omega (notar_count_none bs abstains λ b. refl)
+vote_count bs d skips = omega (notar_count_none bs skips λ b. refl)
+vote_count bs d (notarizes x) = omega (notar_count_one x bs d)
+
+count_vote_tests :
+    (g : Node → Vote) (bs : List ℕ) → Distinct bs → (u : Node) → count (vote_tests g bs) u ≤ 1
+unfolding count
+count_vote_tests g bs d u = omega (count_notar_tests g bs u, vote_count bs d (g u))
+
+mod _ (vs : List Node) where
+  -- Definition 12: a pool counts one first-round vote of each validator, so the skip and
+  -- notarization stake that a vote function shows for distinct blocks is at most all stake.
+  pub votes_le_total :
+      (g : Node → Vote) (bs : List ℕ) → Distinct bs → sum_tests (vote_tests g bs) vs ≤ total vs
+  votes_le_total g bs d =
+      omega (tests_le (vote_tests g bs) (λ v. true) 1 vs λ v i. count_vote_tests g bs d v,
+        stake_of_true vs)
+
+  -- The stake of the correct validators who skip or notarize one of distinct blocks.
+  pub honest_le : (g : Node → Vote) (bs : List ℕ)
+      → Distinct bs
+      → sum_tests (restrict (λ v. v.correct) (vote_tests g bs)) vs ≤ stake_of (λ v. v.correct) vs
+  honest_le g bs d = omega (
+      tests_le (restrict (λ v. v.correct) (vote_tests g bs)) (λ v. v.correct) 1 vs
+        λ v i.
+          le_cond {S = Statement} v.correct (count (vote_tests g bs) v) _
+            (quantumglow.Sums.count_restrict (λ w. w.correct) (vote_tests g bs) v)
+            (count_vote_tests g bs d v))
+
+  -- What the slot's votes are, as far as the bounds need them.
+  abbrev pub SafeToNotar : (Node → Vote) → ℕ → Type 0
+  SafeToNotar g b =
+      (2 * total vs ≤ 5 * stake_of (λ u. is_notar b (g u)) vs)
+      ⊎ ((3 * total vs
+            ≤ 5 * (stake_of (λ u. is_skip (g u)) vs + stake_of (λ u. is_notar b (g u)) vs))
+          × (total vs ≤ 5 * stake_of (λ u. is_notar b (g u)) vs))
+
+  pub record Slot : Type 0 where
+    -- The first-round vote each correct validator cast: one skip or notarization vote.
+    pub first : Node → Vote
+    pub notar_signed : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar_st b) ≡ is_notar b (first u)
+    -- `view v u`: the vote of `u` that node `v` counts, when it casts its last notar-fallback
+    -- vote. A pool keeps the first vote of each validator, so it shows one vote of each, and
+    -- as signatures can't be forged, a correct validator's is the one it cast.
+    pub view : Node → Node → Vote
+    pub view_genuine :
+        (v u : Node) → In u vs → u.correct ≡ true → (view v u ≡ abstains) ⊎ (view v u ≡ first u)
+    -- Definition 16: a correct node casts a notar-fallback vote for `b` only after
+    -- SafeToNotar(b). Its conditions only grow with the pool, so they hold in its last view.
+    pub safe_to_notar : (v : Node) (b : ℕ)
+        → In v vs
+        → v.correct ≡ true
+        → v.signed (notar_fallback_st b) ≡ true
+        → SafeToNotar (view v) b
+
+  -- `a && b` is true only if both are.
+  both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+  both true b e = (refl, e)
+  both false b e = absurd (std.Bool.false≢true e)
+
+  -- Byzantine validators hold less than 20% of stake.
+  abbrev pub Assumption1 : Type 0
+  Assumption1 = 5 * byzantine vs < total vs
+
+  mod _ (sl : Slot) where
+    -- The notation of the paper's proof, on correct validators: σ, the skip stake, ν b the notarization
+    -- stake of block `b`, and φ b its notar-fallback stake.
+    abbrev pub σ : ℕ
+    σ = stake_of (λ v. is_skip (sl.first v) && v.correct) vs
+
+    abbrev pub ν : ℕ → ℕ
+    ν b = stake_of (λ v. is_notar b (sl.first v) && v.correct) vs
+
+    abbrev pub φ : ℕ → ℕ
+    φ b = stake_of (λ v. v.signed (notar_fallback_st b) && v.correct) vs
+
+    abbrev pub honest : ℕ
+    honest = stake_of (λ v. v.correct) vs
+
+    -- A test on votes that `abstains` fails passes a correct validator's vote in a view only if
+    -- it passes the vote that validator cast.
+    genuine : (t : Vote → Bool)
+        → t abstains ≡ false
+        → (v u : Node) → In u vs
+        → (t (sl.view v u) && u.correct) ≡ true
+        → (t (sl.first u) && u.correct) ≡ true
+    genuine t ta v u i e =
+        let c = (both _ _ e).1 in
+        elim (sl.view_genuine v u i c) [
+          | inl a ↦ absurd (std.Bool.false≢true (sym ta ∙ ap t (sym a) ∙ (both _ _ e).0))
+          | inr q ↦ subst (λ x. (t x && u.correct) ≡ true) q e
+        ]
+
+    restricted_notar_le : (v : Node) (bs : List ℕ)
+        → sum_tests (restrict (λ w. w.correct) (notar_tests (sl.view v) bs)) vs
+          ≤ sum_tests (restrict (λ w. w.correct) (notar_tests sl.first bs)) vs
+    unfolding sum_tests restrict notar_tests
+    restricted_notar_le v [] = omega
+    restricted_notar_le v (b ∷ bs) =
+        omega (stake_of_mono _ _ vs (genuine (is_notar b) refl v), restricted_notar_le v bs)
+
+    -- In a correct node's view, the skip and notarization stake of distinct blocks is at most
+    -- the votes correct validators cast for them, and the byzantine stake once.
+    pub view_le_honest : (v : Node) (bs : List ℕ)
+        → Distinct bs
+        → sum_tests (vote_tests (sl.view v) bs) vs
+          ≤ sum_tests (restrict (λ w. w.correct) (vote_tests sl.first bs)) vs + byzantine vs
+    unfolding sum_tests restrict
+    view_le_honest v bs d = omega (sum_split (vote_tests (sl.view v) bs) vs,
+        byzantine_parts_le (vote_tests (sl.view v) bs) vs
+          λ u i. count_vote_tests (sl.view v) bs d u,
+        stake_of_mono _ _ vs (genuine is_skip refl v), restricted_notar_le v bs)
+
+    -- One block's notarization stake in a view, likewise.
+    pub seen_notar_le :
+        (v : Node) (b : ℕ) → stake_of (λ u. is_notar b (sl.view v u)) vs ≤ ν b + byzantine vs
+    seen_notar_le v b =
+        omega
+          (quantumglow.Stake.signers_le_correct_and_byzantine (λ u. is_notar b (sl.view v u)) vs,
+            stake_of_mono _ _ vs (genuine (is_notar b) refl v))
+
+    -- Lemma 47, its inequality: a correct node that casts notar-fallback votes for two blocks saw
+    -- skip and notarization votes of 80% of stake for them, so σ + ν b + ν b' ≥ 80% − f.
+    pub two_fallback_votes : (v : Node) (b b' : ℕ)
+        → In v vs
+        → v.correct ≡ true
+        → (b ≡ b' → ⊥)
+        → v.signed (notar_fallback_st b) ≡ true
+        → v.signed (notar_fallback_st b') ≡ true
+        → 4 * total vs ≤ 5 * (σ + ν b + ν b') + 5 * byzantine vs
+    unfolding sum_tests restrict notar_tests
+    two_fallback_votes v b b' i c ne fb fb' =
+        let d : Distinct [ b, b' ] = (λ m. elim m [ inl p ↦ ne p | inr z ↦ z ], (λ z. z, tt)) in
+        let le = view_le_honest v [ b, b' ] d in
+        elim (sl.safe_to_notar v b i c fb) [
+          | inl x ↦ elim (sl.safe_to_notar v b' i c fb') [
+            | inl y ↦ omega (le, x, y)
+            | inr y ↦ omega (le, x, y.0, y.1)
+          ]
+          | inr x ↦ elim (sl.safe_to_notar v b' i c fb') [
+            | inl y ↦ omega (le, x.0, x.1, y)
+            | inr y ↦ omega (le, x.0, x.1, y.0, y.1)
+          ]
+        ]
+
+    -- A vote that notarizes `b` is `notarizes b`.
+    notarizes_of : (b : ℕ) (f : Vote) → is_notar b f ≡ true → f ≡ notarizes b
+    notarizes_of b abstains e = absurd (std.Bool.false≢true e)
+    notarizes_of b skips e = absurd (std.Bool.false≢true e)
+    notarizes_of b (notarizes x) e = ap notarizes ((eqb-eq-true_iff x b).0 e)
+
+    -- From Definition 16: a correct node casts notar-fallback votes for at most three blocks.
+    -- Each block it votes for needs 20% of notarization votes in its view, and four of them leave
+    -- the skip votes too few for any but the 40% condition, which four blocks can't all meet.
+    pub no_four_fallback_votes :
+        Assumption1
+        → (v : Node) (b₁ b₂ b₃ b₄ : ℕ) → In v vs
+        → v.correct ≡ true
+        → Distinct [ b₁, b₂, b₃, b₄ ]
+        → v.signed (notar_fallback_st b₁) ≡ true
+        → v.signed (notar_fallback_st b₂) ≡ true
+        → v.signed (notar_fallback_st b₃) ≡ true
+        → v.signed (notar_fallback_st b₄) ≡ true
+        → ⊥
+    unfolding sum_tests notar_tests
+    no_four_fallback_votes a v b₁ b₂ b₃ b₄ i c d f₁ f₂ f₃ f₄ =
+        let le = votes_le_total (sl.view v) [ b₁, b₂, b₃, b₄ ] d in
+        let s1 = sl.safe_to_notar v b₁ i c f₁ in
+        let s2 = sl.safe_to_notar v b₂ i c f₂ in
+        let s3 = sl.safe_to_notar v b₃ i c f₃ in
+        let s4 = sl.safe_to_notar v b₄ i c f₄ in
+        elim s1 [
+          | inl s1x ↦ elim s2 [
+            | inl s2x ↦ elim s3 [
+              | inl s3x ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1x, s2x, s3x, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1x, s2x, s3x, s4y.0, s4y.1))
+              ]
+              | inr s3y ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1x, s2x, s3y.0, s3y.1, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1x, s2x, s3y.0, s3y.1, s4y.0, s4y.1))
+              ]
+            ]
+            | inr s2y ↦ elim s3 [
+              | inl s3x ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1x, s2y.0, s2y.1, s3x, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1x, s2y.0, s2y.1, s3x, s4y.0, s4y.1))
+              ]
+              | inr s3y ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1x, s2y.0, s2y.1, s3y.0, s3y.1, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1x, s2y.0, s2y.1, s3y.0, s3y.1, s4y.0, s4y.1))
+              ]
+            ]
+          ]
+          | inr s1y ↦ elim s2 [
+            | inl s2x ↦ elim s3 [
+              | inl s3x ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1y.0, s1y.1, s2x, s3x, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1y.0, s1y.1, s2x, s3x, s4y.0, s4y.1))
+              ]
+              | inr s3y ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1y.0, s1y.1, s2x, s3y.0, s3y.1, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1y.0, s1y.1, s2x, s3y.0, s3y.1, s4y.0, s4y.1))
+              ]
+            ]
+            | inr s2y ↦ elim s3 [
+              | inl s3x ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1y.0, s1y.1, s2y.0, s2y.1, s3x, s4x))
+                | inr s4y ↦ absurd (omega (le, a, s1y.0, s1y.1, s2y.0, s2y.1, s3x, s4y.0, s4y.1))
+              ]
+              | inr s3y ↦ elim s4 [
+                | inl s4x ↦ absurd (omega (le, a, s1y.0, s1y.1, s2y.0, s2y.1, s3y.0, s3y.1, s4x))
+                | inr s4y ↦
+                    absurd (omega (le, a, s1y.0, s1y.1, s2y.0, s2y.1, s3y.0, s3y.1, s4y.0, s4y.1))
+              ]
+            ]
+          ]
+        ]
+
+    -- In a view that has notar-fallback votes for three blocks, the skip and notarization votes
+    -- for them make up all stake.
+    three_fill_view : (v : Node) (b₁ b₂ b₃ : ℕ)
+        → In v vs
+        → v.correct ≡ true
+        → Distinct [ b₁, b₂, b₃ ]
+        → v.signed (notar_fallback_st b₁) ≡ true
+        → v.signed (notar_fallback_st b₂) ≡ true
+        → v.signed (notar_fallback_st b₃) ≡ true
+        → total vs ≤ sum_tests (vote_tests (sl.view v) [ b₁, b₂, b₃ ]) vs
+    unfolding sum_tests notar_tests
+    three_fill_view v b₁ b₂ b₃ i c d f₁ f₂ f₃ =
+        let le = votes_le_total (sl.view v) [ b₁, b₂, b₃ ] d in
+        let s1 = sl.safe_to_notar v b₁ i c f₁ in
+        let s2 = sl.safe_to_notar v b₂ i c f₂ in
+        let s3 = sl.safe_to_notar v b₃ i c f₃ in
+        elim s1 [
+          | inl s1x ↦ elim s2 [
+            | inl s2x ↦ elim s3 [
+              | inl s3x ↦ omega (le, s1x, s2x, s3x)
+              | inr s3y ↦ omega (le, s1x, s2x, s3y.0, s3y.1)
+            ]
+            | inr s2y ↦ elim s3 [
+              | inl s3x ↦ omega (le, s1x, s2y.0, s2y.1, s3x)
+              | inr s3y ↦ omega (le, s1x, s2y.0, s2y.1, s3y.0, s3y.1)
+            ]
+          ]
+          | inr s1y ↦ elim s2 [
+            | inl s2x ↦ elim s3 [
+              | inl s3x ↦ omega (le, s1y.0, s1y.1, s2x, s3x)
+              | inr s3y ↦ omega (le, s1y.0, s1y.1, s2x, s3y.0, s3y.1)
+            ]
+            | inr s2y ↦ elim s3 [
+              | inl s3x ↦ omega (le, s1y.0, s1y.1, s2y.0, s2y.1, s3x)
+              | inr s3y ↦ omega (le, s1y.0, s1y.1, s2y.0, s2y.1, s3y.0, s3y.1)
+            ]
+          ]
+        ]
+
+    -- One validator's part of `no_other_notarization`: it passes at most one of the view's
+    -- tests and the test "is correct and notarized b₄".
+    other_count : (v : Node) (b₁ b₂ b₃ b₄ : ℕ)
+        → Distinct [ b₁, b₂, b₃ ]
+        → (Elem b₄ [ b₁, b₂, b₃ ] → ⊥)
+        → (u : Node) → In u vs
+        → count
+            (vote_tests (sl.view v) [ b₁, b₂, b₃ ]
+              ++ [ λ w. is_notar b₄ (sl.first w) && w.correct ])
+            u
+          ≤ 1
+    unfolding count notar_tests notar_count
+    other_count v b₁ b₂ b₃ b₄ d n u i = go (is_notar b₄ (sl.first u) && u.correct) refl
+      where
+        L : List ℕ
+        L = [ b₁, b₂, b₃ ]
+
+        go : (x : Bool)
+            → (is_notar b₄ (sl.first u) && u.correct) ≡ x
+            → bit (is_skip (sl.view v u))
+                + (bit (is_notar b₁ (sl.view v u))
+                    + (bit (is_notar b₂ (sl.view v u))
+                        + (bit (is_notar b₃ (sl.view v u))
+                            + (bit (is_notar b₄ (sl.first u) && u.correct) + 0))))
+              ≤ 1
+        go false e = omega (vote_count L d (sl.view v u), ap bit e)
+        go true e =
+            let x = both _ _ e in
+            let fu = notarizes_of b₄ (sl.first u) x.0 in
+            let shown : Vote → ℕ = λ f. bit (is_skip f) + notar_count L f in
+            elim (sl.view_genuine v u i x.1) [
+              | inl a ↦ omega (ap shown a, ap bit e)
+              | inr q ↦ omega (ap shown (q ∙ fu), notar_count_absent b₄ L n, ap bit e)
+            ]
+
+    -- The step of Lemma 46's proof: if a correct node casts notar-fallback votes for three blocks, no
+    -- correct validator cast a notarization vote for any other block of the slot.
+    pub no_other_notarization : (v : Node) (b₁ b₂ b₃ b₄ : ℕ)
+        → In v vs
+        → v.correct ≡ true
+        → Distinct [ b₁, b₂, b₃ ]
+        → (Elem b₄ [ b₁, b₂, b₃ ] → ⊥)
+        → v.signed (notar_fallback_st b₁) ≡ true
+        → v.signed (notar_fallback_st b₂) ≡ true
+        → v.signed (notar_fallback_st b₃) ≡ true
+        → ν b₄ ≡ 0
+    unfolding sum_tests notar_tests
+    no_other_notarization v b₁ b₂ b₃ b₄ i c d n f₁ f₂ f₃ =
+        let ps =
+          vote_tests (sl.view v) [ b₁, b₂, b₃ ] ++ [ λ w. is_notar b₄ (sl.first w) && w.correct ] in
+        omega (tests_le ps (λ w. true) 1 vs λ u m. other_count v b₁ b₂ b₃ b₄ d n u m,
+          stake_of_true vs, three_fill_view v b₁ b₂ b₃ i c d f₁ f₂ f₃)
+
+    -- ---- Lemma 48
+
+    -- A notar-fallback cert for `b` takes notarization or notar-fallback votes of 60% of stake
+    -- (Lemma 66 gives this for weak certs).
+    abbrev pub Cert : ℕ → Type 0
+    Cert b =
+        3 * total vs
+        ≤ 5 * stake_of (λ u. u.signed (notar_st b) || u.signed (notar_fallback_st b)) vs
+
+    cover_bool : (a f c : Bool) → ((a || f) && c) ≡ true → ((a && c) || (f && c)) ≡ true
+    cover_bool true f true e = refl
+    cover_bool false true true e = refl
+    cover_bool a f false e = absurd (std.Bool.false≢true (sym (and_false (a || f)) ∙ e))
+      where
+        and_false : (x : Bool) → (x && false) ≡ false
+        and_false true = refl
+        and_false false = refl
+    cover_bool false false true e = absurd (std.Bool.false≢true e)
+
+    -- (2) of the paper: a notar-fallback cert for `b` has ν b + φ b ≥ 60% − f.
+    pub cert_honest : (b : ℕ) → Cert b → 3 * total vs ≤ 5 * (ν b + φ b) + 5 * byzantine vs
+    cert_honest b c =
+        omega
+          (quantumglow.Stake.signers_le_correct_and_byzantine
+              (λ u. u.signed (notar_st b) || u.signed (notar_fallback_st b)) vs,
+            quantumglow.Sums.stake_of_cover
+              (λ u. (u.signed (notar_st b) || u.signed (notar_fallback_st b)) && u.correct)
+              (λ u. is_notar b (sl.first u) && u.correct)
+              (λ u. u.signed (notar_fallback_st b) && u.correct) vs
+              λ u i e.
+                let ok = (both _ _ e).1 in
+                subst
+                  (λ x. ((x && u.correct) || (u.signed (notar_fallback_st b) && u.correct)) ≡ true)
+                  (sl.notar_signed u b i ok)
+                  (cover_bool (u.signed (notar_st b)) (u.signed (notar_fallback_st b)) u.correct e))
+
+    zero_or_positive : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+    zero_or_positive zero = inl refl
+    zero_or_positive (suc n) = inr omega
+
+    -- (4) of the paper: a notar-fallback cert for `b` has ν b ≥ 20% − f. With no notar-fallback votes
+    -- of correct validators it has more; with one, that validator saw 20% of notarization votes.
+    pub notar_low : (b : ℕ) → Cert b → total vs ≤ 5 * ν b + 5 * byzantine vs
+    notar_low b c = elim (zero_or_positive (φ b)) [
+      | inl z ↦ omega (cert_honest b c, z)
+      | inr p ↦
+          let w = quantumglow.Stake.signer_of_positive _ vs p in
+          let x = both _ _ w.2 in
+          let seen = seen_notar_le w.0 b in
+          elim (sl.safe_to_notar w.0 b w.1 x.1 x.0) [
+            | inl y ↦ omega (seen, y)
+            | inr y ↦ omega (seen, y.1)
+          ]
+    ]
+
+    -- Some correct validator cast notar-fallback votes for both blocks.
+    pub exists_node : (Node → Bool) → List Node → Bool
+    exists_node p [] = false
+    exists_node p (u ∷ us) = cond (p u) true (exists_node p us)
+
+    abbrev pub both_fallback : ℕ → ℕ → Node → Bool
+    both_fallback x y u =
+        u.correct && (u.signed (notar_fallback_st x) && u.signed (notar_fallback_st y))
+
+    abbrev pub edge : ℕ → ℕ → Bool
+    edge x y = exists_node (both_fallback x y) vs
+
+    exists_true : (p : Node → Bool) (us : List Node)
+        → exists_node p us ≡ true
+        → (u : Node) × In u us × (p u ≡ true)
+    unfolding exists_node
+    exists_true p [] e = absurd (std.Bool.false≢true e)
+    exists_true p (u ∷ us) e = go (exists_true p us) (p u) refl e
+      where
+        go :
+            (exists_node p us ≡ true → (w : Node) × In w us × (p w ≡ true))
+            → (c : Bool) → p u ≡ c
+            → cond c true (exists_node p us) ≡ true
+            → (w : Node) × In w (u ∷ us) × (p w ≡ true)
+        go ih true q e' = (u, quantumglow.Stake.here, q)
+        go ih false q e' = let r = ih e' in (r.0, quantumglow.Stake.there r.1, r.2)
+
+    exists_false : (p : Node → Bool) (us : List Node)
+        → exists_node p us ≡ false
+        → (u : Node) → In u us
+        → p u ≡ false
+    unfolding exists_node
+    exists_false p [] e u i = elim i [ ]
+    exists_false p (w ∷ us) e u i = go (exists_false p us) (p w) refl e u i
+      where
+        go :
+            (exists_node p us ≡ false → (z : Node) → In z us → p z ≡ false)
+            → (c : Bool) → p w ≡ c
+            → cond c true (exists_node p us) ≡ false
+            → (z : Node) → In z (w ∷ us)
+            → p z ≡ false
+        go ih true q e' z j = absurd (std.Bool.true≢false e')
+        go ih false q e' z quantumglow.Stake.here = q
+        go ih false q e' z (quantumglow.Stake.there j) = ih e' z j
+
+    -- An edge is a correct node with notar-fallback votes for both blocks, so Lemma 47 applies.
+    pub edge_inequality : (x y : ℕ)
+        → (x ≡ y → ⊥)
+        → edge x y ≡ true
+        → 4 * total vs ≤ 5 * (σ + ν x + ν y) + 5 * byzantine vs
+    edge_inequality x y ne e =
+        let w = exists_true _ vs e in
+        let p = both _ _ w.2 in
+        let q = both _ _ p.1 in two_fallback_votes w.0 x y w.1 p.0 ne q.0 q.1
+
+    -- The tests "cast a notar-fallback vote for b", for each `b` of a list.
+    unfoldable pub fb_tests : List ℕ → List (Node → Bool)
+    fb_tests [] = []
+    fb_tests (b ∷ bs) = (λ u. u.signed (notar_fallback_st b)) ∷ fb_tests bs
+
+    le_cond_if : (c : Bool) (n m k : ℕ) → m ≡ cond c n 0 → (c ≡ true → n ≤ k) → m ≤ cond c k 0
+    le_cond_if true n m k e h = omega (h refl)
+    le_cond_if false n m k e h = omega
+
+    -- Correct validators' notar-fallback stake of a list of blocks is at most `k` times their
+    -- stake, if no correct validator votes for more than `k` of them.
+    fallback_sum_le : (bs : List ℕ) (k : ℕ)
+        → ((u : Node) → In u vs → u.correct ≡ true → count (fb_tests bs) u ≤ k)
+        → sum_tests (restrict (λ w. w.correct) (fb_tests bs)) vs ≤ k * honest
+    fallback_sum_le bs k h =
+        tests_le (restrict (λ w. w.correct) (fb_tests bs)) (λ w. w.correct) k vs
+          λ u i.
+            le_cond_if u.correct (count (fb_tests bs) u) _ k
+              (quantumglow.Sums.count_restrict (λ w. w.correct) (fb_tests bs) u) (h u i)
+
+    -- Where there is no edge, no correct validator has notar-fallback votes for both blocks.
+    no_edge : (x y : ℕ)
+        → edge x y ≡ false
+        → (u : Node) → In u vs
+        → u.correct ≡ true
+        → (u.signed (notar_fallback_st x) && u.signed (notar_fallback_st y)) ≡ false
+    no_edge x y e u i c =
+        subst
+          (λ z. (z && (u.signed (notar_fallback_st x) && u.signed (notar_fallback_st y))) ≡ false) c
+          (exists_false _ vs e u i)
+
+    at_most_one3 : (x0 x1 x2 : Bool)
+        → (x0 && x1) ≡ false
+        → (x0 && x2) ≡ false
+        → (x1 && x2) ≡ false
+        → bit x0 + bit x1 + bit x2 ≤ 1
+    at_most_one3 true true true h01 h02 h12 = absurd (std.Bool.true≢false h01)
+    at_most_one3 true true false h01 h02 h12 = absurd (std.Bool.true≢false h01)
+    at_most_one3 true false true h01 h02 h12 = absurd (std.Bool.true≢false h02)
+    at_most_one3 true false false h01 h02 h12 = omega
+    at_most_one3 false true true h01 h02 h12 = absurd (std.Bool.true≢false h12)
+    at_most_one3 false true false h01 h02 h12 = omega
+    at_most_one3 false false true h01 h02 h12 = omega
+    at_most_one3 false false false h01 h02 h12 = omega
+
+    at_most_one4 : (x0 x1 x2 x3 : Bool)
+        → (x0 && x1) ≡ false
+        → (x0 && x2) ≡ false
+        → (x0 && x3) ≡ false
+        → (x1 && x2) ≡ false
+        → (x1 && x3) ≡ false
+        → (x2 && x3) ≡ false
+        → bit x0 + bit x1 + bit x2 + bit x3 ≤ 1
+    at_most_one4 true true true true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h01)
+    at_most_one4 true true true false h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h01)
+    at_most_one4 true true false true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h01)
+    at_most_one4 true true false false h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h01)
+    at_most_one4 true false true true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h02)
+    at_most_one4 true false true false h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h02)
+    at_most_one4 true false false true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h03)
+    at_most_one4 true false false false h01 h02 h03 h12 h13 h23 = omega
+    at_most_one4 false true true true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h12)
+    at_most_one4 false true true false h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h12)
+    at_most_one4 false true false true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h13)
+    at_most_one4 false true false false h01 h02 h03 h12 h13 h23 = omega
+    at_most_one4 false false true true h01 h02 h03 h12 h13 h23 = absurd (std.Bool.true≢false h23)
+    at_most_one4 false false true false h01 h02 h03 h12 h13 h23 = omega
+    at_most_one4 false false false true h01 h02 h03 h12 h13 h23 = omega
+    at_most_one4 false false false false h01 h02 h03 h12 h13 h23 = omega
+
+    at_most_two5 : (x0 x1 x2 x3 x4 : Bool)
+        → ((x0 && (x1 && x2)) ≡ true → ⊥)
+        → ((x0 && (x1 && x3)) ≡ true → ⊥)
+        → ((x0 && (x1 && x4)) ≡ true → ⊥)
+        → ((x0 && (x2 && x3)) ≡ true → ⊥)
+        → ((x0 && (x2 && x4)) ≡ true → ⊥)
+        → ((x0 && (x3 && x4)) ≡ true → ⊥)
+        → ((x1 && (x2 && x3)) ≡ true → ⊥)
+        → ((x1 && (x2 && x4)) ≡ true → ⊥)
+        → ((x1 && (x3 && x4)) ≡ true → ⊥)
+        → ((x2 && (x3 && x4)) ≡ true → ⊥)
+        → bit x0 + bit x1 + bit x2 + bit x3 + bit x4 ≤ 2
+    at_most_two5 true true true true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t012 refl)
+    at_most_two5 true true true true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t012 refl)
+    at_most_two5 true true true false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t012 refl)
+    at_most_two5 true true true false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t012 refl)
+    at_most_two5 true true false true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t013 refl)
+    at_most_two5 true true false true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t013 refl)
+    at_most_two5 true true false false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t014 refl)
+    at_most_two5 true true false false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 true false true true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t023 refl)
+    at_most_two5 true false true true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t023 refl)
+    at_most_two5 true false true false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t024 refl)
+    at_most_two5 true false true false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 true false false true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t034 refl)
+    at_most_two5 true false false true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 true false false false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 true false false false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false true true true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t123 refl)
+    at_most_two5 false true true true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t123 refl)
+    at_most_two5 false true true false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t124 refl)
+    at_most_two5 false true true false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false true false true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t134 refl)
+    at_most_two5 false true false true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false true false false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false true false false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false true true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        absurd (t234 refl)
+    at_most_two5 false false true true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false true false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false true false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false false true true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false false true false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false false false true t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+    at_most_two5 false false false false false t012 t013 t014 t023 t024 t034 t123 t124 t134 t234 =
+        omega
+
+    distinct5 : (a b c d e : ℕ)
+        → (a ≡ b → ⊥)
+        → (a ≡ c → ⊥)
+        → (a ≡ d → ⊥)
+        → (a ≡ e → ⊥)
+        → (b ≡ c → ⊥)
+        → (b ≡ d → ⊥)
+        → (b ≡ e → ⊥)
+        → (c ≡ d → ⊥)
+        → (c ≡ e → ⊥)
+        → (d ≡ e → ⊥)
+        → Distinct [ a, b, c, d, e ]
+    distinct5 a b c d e ab ac ad ae bc bd be cd ce de =
+        (λ m. elim m [
+          | inl p ↦ ab p
+          | inr m ↦ elim m [
+            | inl p ↦ ac p
+            | inr m ↦ elim m [ inl p ↦ ad p | inr m ↦ elim m [ inl p ↦ ae p | inr z ↦ z ] ]
+          ]
+        ],
+          (λ m. elim m [
+            | inl p ↦ bc p
+            | inr m ↦ elim m [ inl p ↦ bd p | inr m ↦ elim m [ inl p ↦ be p | inr z ↦ z ] ]
+          ],
+          (λ m. elim m [ inl p ↦ cd p | inr m ↦ elim m [ inl p ↦ ce p | inr z ↦ z ] ],
+          (λ m. elim m [ inl p ↦ de p | inr z ↦ z ], (λ z. z, tt)))))
+
+    distinct4 : (a b c d : ℕ)
+        → (a ≡ b → ⊥)
+        → (a ≡ c → ⊥)
+        → (a ≡ d → ⊥)
+        → (b ≡ c → ⊥)
+        → (b ≡ d → ⊥)
+        → (c ≡ d → ⊥)
+        → Distinct [ a, b, c, d ]
+    distinct4 a b c d ab ac ad bc bd cd =
+        (λ m. elim m [
+          | inl p ↦ ab p
+          | inr m ↦ elim m [ inl p ↦ ac p | inr m ↦ elim m [ inl p ↦ ad p | inr z ↦ z ] ]
+        ],
+          (λ m. elim m [ inl p ↦ bc p | inr m ↦ elim m [ inl p ↦ bd p | inr z ↦ z ] ],
+          (λ m. elim m [ inl p ↦ cd p | inr z ↦ z ], (λ z. z, tt))))
+
+    distinct3 : (a b c : ℕ) → (a ≡ b → ⊥) → (a ≡ c → ⊥) → (b ≡ c → ⊥) → Distinct [ a, b, c ]
+    distinct3 a b c ab ac bc =
+        (λ m. elim m [ inl p ↦ ab p | inr m ↦ elim m [ inl p ↦ ac p | inr z ↦ z ] ],
+          (λ m. elim m [ inl p ↦ bc p | inr z ↦ z ], (λ z. z, tt)))
+
+    outside3 : (w a b c : ℕ) → (a ≡ w → ⊥) → (b ≡ w → ⊥) → (c ≡ w → ⊥) → Elem w [ a, b, c ] → ⊥
+    outside3 w a b c aw bw cw m = elim m [
+      | inl p ↦ aw (sym p)
+      | inr m ↦ elim m [ inl p ↦ bw (sym p) | inr m ↦ elim m [ inl p ↦ cw (sym p) | inr z ↦ z ] ]
+    ]
+
+    -- Lemma 48, the star case: four blocks with no edge between them. Each correct validator
+    -- votes for at most one of them, which leaves too little stake for their certs.
+    pub star_absurd :
+        Assumption1
+        → (c a b d e : ℕ) → (c ≡ a → ⊥)
+        → (c ≡ b → ⊥)
+        → (c ≡ d → ⊥)
+        → (c ≡ e → ⊥)
+        → (a ≡ b → ⊥)
+        → (a ≡ d → ⊥)
+        → (a ≡ e → ⊥)
+        → (b ≡ d → ⊥)
+        → (b ≡ e → ⊥)
+        → (d ≡ e → ⊥)
+        → Cert a
+        → Cert b
+        → Cert d
+        → Cert e
+        → edge a b ≡ false
+        → edge a d ≡ false
+        → edge a e ≡ false
+        → edge b d ≡ false
+        → edge b e ≡ false
+        → edge d e ≡ false
+        → ⊥
+    unfolding sum_tests notar_tests fb_tests restrict count
+    star_absurd A c a b d e n_ca n_cb n_cd n_ce n_ab n_ad n_ae n_bd n_be n_de Ca Cb Cd Ce e_ab e_ad
+          e_ae e_bd e_be e_de =
+        absurd (
+          omega (A,
+            honest_le sl.first [ c, a, b, d, e ]
+              (distinct5 c a b d e n_ca n_cb n_cd n_ce n_ab n_ad n_ae n_bd n_be n_de),
+            quantumglow.Sums.correct_and_byzantine vs, cert_honest a Ca, cert_honest b Cb,
+            cert_honest d Cd, cert_honest e Ce,
+            fallback_sum_le [ a, b, d, e ] 1 λ u i k. omega (
+              at_most_one4 (u.signed (notar_fallback_st a)) (u.signed (notar_fallback_st b))
+                (u.signed (notar_fallback_st d)) (u.signed (notar_fallback_st e))
+                (no_edge a b e_ab u i k) (no_edge a d e_ad u i k) (no_edge a e e_ae u i k)
+                (no_edge b d e_bd u i k) (no_edge b e e_be u i k) (no_edge d e e_de u i k))))
+
+    -- Lemma 48, the triangle case: an edge `x y`, and the other three blocks with no edge between
+    -- them. Lemma 47 for the edge and the certs of the three can't both hold.
+    pub triangle_absurd :
+        Assumption1
+        → (x y a b c : ℕ) → (x ≡ y → ⊥)
+        → (x ≡ a → ⊥)
+        → (x ≡ b → ⊥)
+        → (x ≡ c → ⊥)
+        → (y ≡ a → ⊥)
+        → (y ≡ b → ⊥)
+        → (y ≡ c → ⊥)
+        → (a ≡ b → ⊥)
+        → (a ≡ c → ⊥)
+        → (b ≡ c → ⊥)
+        → Cert a
+        → Cert b
+        → Cert c
+        → edge x y ≡ true
+        → edge a b ≡ false
+        → edge a c ≡ false
+        → edge b c ≡ false
+        → ⊥
+    unfolding sum_tests notar_tests fb_tests restrict count
+    triangle_absurd A x y a b c nxy nxa nxb nxc nya nyb nyc n_ab n_ac n_bc Ca Cb Cc exy e_ab e_ac
+          e_bc =
+        absurd (
+          omega (A,
+            honest_le sl.first [ x, y, a, b, c ]
+              (distinct5 x y a b c nxy nxa nxb nxc nya nyb nyc n_ab n_ac n_bc),
+            quantumglow.Sums.correct_and_byzantine vs, cert_honest a Ca, cert_honest b Cb,
+            cert_honest c Cc, edge_inequality x y nxy exy,
+            fallback_sum_le [ a, b, c ] 1 λ u i k. omega (
+              at_most_one3 (u.signed (notar_fallback_st a)) (u.signed (notar_fallback_st b))
+                (u.signed (notar_fallback_st c)) (no_edge a b e_ab u i k) (no_edge a c e_ac u i k)
+                (no_edge b c e_bc u i k))))
+
+    -- Lemma 48, the case of two disjoint edges `a b` and `c d`. Lemma 46's step leaves each correct
+    -- validator with votes for at most two of the five blocks, so σ ≤ 2f, and then Lemma 47 for
+    -- both edges asks for more stake than there is.
+    pub disjoint_edges_absurd :
+        Assumption1
+        → (a b c d e : ℕ) → (a ≡ b → ⊥)
+        → (a ≡ c → ⊥)
+        → (a ≡ d → ⊥)
+        → (a ≡ e → ⊥)
+        → (b ≡ c → ⊥)
+        → (b ≡ d → ⊥)
+        → (b ≡ e → ⊥)
+        → (c ≡ d → ⊥)
+        → (c ≡ e → ⊥)
+        → (d ≡ e → ⊥)
+        → Cert a
+        → Cert b
+        → Cert c
+        → Cert d
+        → Cert e
+        → edge a b ≡ true
+        → edge c d ≡ true
+        → ⊥
+    unfolding sum_tests notar_tests fb_tests restrict count
+    disjoint_edges_absurd A a b c d e n_ab n_ac n_ad n_ae n_bc n_bd n_be n_cd n_ce n_de Ca Cb Cc Cd
+          Ce e_ab e_cd =
+        absurd (
+          omega (A,
+            honest_le sl.first [ a, b, c, d, e ]
+              (distinct5 a b c d e n_ab n_ac n_ad n_ae n_bc n_bd n_be n_cd n_ce n_de),
+            quantumglow.Sums.correct_and_byzantine vs, cert_honest a Ca, cert_honest b Cb,
+            cert_honest c Cc, cert_honest d Cd, cert_honest e Ce, notar_low e Ce,
+            edge_inequality a b n_ab e_ab, edge_inequality c d n_cd e_cd,
+            fallback_sum_le [ a, b, c, d, e ] 2 λ u i k. omega (
+              at_most_two5 (u.signed (notar_fallback_st a)) (u.signed (notar_fallback_st b))
+                (u.signed (notar_fallback_st c)) (u.signed (notar_fallback_st d))
+                (u.signed (notar_fallback_st e))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low d Cd,
+                      no_other_notarization u a b c d i k (distinct3 a b c n_ab n_ac n_bc)
+                        (outside3 d a b c n_ad n_bd n_cd) p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low c Cc,
+                      no_other_notarization u a b d c i k (distinct3 a b d n_ab n_ad n_bd)
+                        (outside3 c a b d n_ac n_bc λ p. n_cd (sym p)) p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low c Cc,
+                      no_other_notarization u a b e c i k (distinct3 a b e n_ab n_ae n_be)
+                        (outside3 c a b e n_ac n_bc λ p. n_ce (sym p)) p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low b Cb,
+                      no_other_notarization u a c d b i k (distinct3 a c d n_ac n_ad n_cd)
+                        (outside3 b a c d n_ab (λ p. n_bc (sym p)) λ p. n_bd (sym p)) p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low b Cb,
+                      no_other_notarization u a c e b i k (distinct3 a c e n_ac n_ae n_ce)
+                        (outside3 b a c e n_ab (λ p. n_bc (sym p)) λ p. n_be (sym p)) p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low b Cb,
+                      no_other_notarization u a d e b i k (distinct3 a d e n_ad n_ae n_de)
+                        (outside3 b a d e n_ab (λ p. n_bd (sym p)) λ p. n_be (sym p)) p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low a Ca,
+                      no_other_notarization u b c d a i k (distinct3 b c d n_bc n_bd n_cd)
+                        (outside3 a b c d (λ p. n_ab (sym p)) (λ p. n_ac (sym p)) λ p. n_ad (sym p))
+                        p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low a Ca,
+                      no_other_notarization u b c e a i k (distinct3 b c e n_bc n_be n_ce)
+                        (outside3 a b c e (λ p. n_ab (sym p)) (λ p. n_ac (sym p)) λ p. n_ae (sym p))
+                        p.0 q.0 q.1)))
+                (λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low a Ca,
+                      no_other_notarization u b d e a i k (distinct3 b d e n_bd n_be n_de)
+                        (outside3 a b d e (λ p. n_ab (sym p)) (λ p. n_ad (sym p)) λ p. n_ae (sym p))
+                        p.0 q.0 q.1)))
+                λ h.
+                  let p = both _ _ h in
+                  let q = both _ _ p.1 in
+                  absurd (
+                    omega (A, notar_low a Ca,
+                      no_other_notarization u c d e a i k (distinct3 c d e n_cd n_ce n_de)
+                        (outside3 a c d e (λ p. n_ac (sym p)) (λ p. n_ad (sym p)) λ p. n_ae (sym p))
+                        p.0 q.0 q.1)))))
+
+    -- Every graph on five blocks, with the edges of Lemma 48, has four blocks with no edge
+    -- between them, or a triangle and two blocks with no edge to the third, or two disjoint
+    -- edges. This goes through the cases, which a script found and checked to cover all 1024
+    -- graphs, rather than proving the paper's "a pairwise-intersecting family of pairs is a star or
+    -- a triangle".
+    classify :
+        Assumption1
+        → (b0 b1 b2 b3 b4 : ℕ) → (b0 ≡ b1 → ⊥)
+        → (b0 ≡ b2 → ⊥)
+        → (b0 ≡ b3 → ⊥)
+        → (b0 ≡ b4 → ⊥)
+        → (b1 ≡ b2 → ⊥)
+        → (b1 ≡ b3 → ⊥)
+        → (b1 ≡ b4 → ⊥)
+        → (b2 ≡ b3 → ⊥)
+        → (b2 ≡ b4 → ⊥)
+        → (b3 ≡ b4 → ⊥)
+        → Cert b0
+        → Cert b1
+        → Cert b2
+        → Cert b3
+        → Cert b4
+        → (e01 e02 e03 e04 e12 e13 e14 e23 e24 e34 : Bool) → edge b0 b1 ≡ e01
+        → edge b0 b2 ≡ e02
+        → edge b0 b3 ≡ e03
+        → edge b0 b4 ≡ e04
+        → edge b1 b2 ≡ e12
+        → edge b1 b3 ≡ e13
+        → edge b1 b4 ≡ e14
+        → edge b2 b3 ≡ e23
+        → edge b2 b4 ≡ e24
+        → edge b3 b4 ≡ e34
+        → ⊥
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 true _ _ _ _ _
+          _ true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3
+          C4 p01 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 true _ _ _ _ _
+          _ false true _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b1 b2 b4 b3 n01 n02 n04 n03 n12 n14 n13 n24 n23
+          (λ p. n34 (sym p)) C0 C1 C2 C4 C3 p01 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 true _ _ _ _ _
+          _ false false true p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b1 b3 b4 b2 n01 n03 n04 n02 n13 n14 n12 n34 (λ p. n23 (sym p))
+          (λ p. n24 (sym p)) C0 C1 C3 C4 C2 p01 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 true _ _ _ _ _
+          _ false false false p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C2 C3 C4 p01 p23
+          p24 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true _ _
+          _ true _ _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b2 b1 b3 b4 n02 n01 n03 n04 (λ p. n12 (sym p)) n23 n24 n13 n14
+          n34 C0 C2 C1 C3 C4 p02 p13
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true _ _
+          _ false true _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b2 b1 b4 b3 n02 n01 n04 n03 (λ p. n12 (sym p)) n24 n23 n14 n13
+          (λ p. n34 (sym p)) C0 C2 C1 C4 C3 p02 p14
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true true
+          _ true false false _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b3 b1 b2 b4 n03 n01 n02 n04 (λ p. n13 (sym p)) (λ p. n23 (sym p))
+          n34 n12 n14 n24 C0 C3 C1 C2 C4 p03 p12
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false true true false false _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b1 b2 b3 n04 n01 n02 n03 (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n12 n13 n23 C0 C4 C1 C2 C3 p04 p12
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false false true false false _ _ true p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b2 b3 b4 b1 n02 n03 n04 n01 n23 n24 (λ p. n12 (sym p)) n34
+          (λ p. n13 (sym p)) (λ p. n14 (sym p)) C0 C2 C3 C4 C1 p02 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false false true false false _ _ false p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b2 b0 b1 b3 b4 (λ p. n02 (sym p)) (λ p. n12 (sym p)) n23 n24 n01 n03 n04 n13
+          n14 n34 C0 C1 C3 C4 p01 p03 p04 p13 p14 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true true
+          true false false false true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b2 b3 b1 n04 n02 n03 n01 (λ p. n24 (sym p)) (λ p. n34 (sym p))
+          (λ p. n14 (sym p)) n23 (λ p. n12 (sym p)) (λ p. n13 (sym p)) C0 C4 C2 C3 C1 p04 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true true
+          false false false false true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b2 b3 b0 b1 b4 n23 (λ p. n02 (sym p)) (λ p. n12 (sym p)) n24
+          (λ p. n03 (sym p)) (λ p. n13 (sym p)) n34 n01 n04 n14 C0 C1 C4 p23 p01 p04 p14
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true true
+          _ false false false false true _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b3 b2 b4 b1 n03 n02 n04 n01 (λ p. n23 (sym p)) n34
+          (λ p. n13 (sym p)) n24 (λ p. n12 (sym p)) (λ p. n14 (sym p)) C0 C3 C2 C4 C1 p03 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true true
+          _ false false false false false _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b0 b3 b1 b2 b4 n03 n01 n02 n04 (λ p. n13 (sym p)) (λ p. n23 (sym p)) n34
+          n12 n14 n24 C1 C2 C4 p03 p12 p14 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false true false false false true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b2 b3 b1 n04 n02 n03 n01 (λ p. n24 (sym p)) (λ p. n34 (sym p))
+          (λ p. n14 (sym p)) n23 (λ p. n12 (sym p)) (λ p. n13 (sym p)) C0 C4 C2 C3 C1 p04 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false true false false false false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b0 b4 b1 b2 b3 n04 n01 n02 n03 (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n12 n13 n23 C1 C2 C3 p04 p12 p13 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false false false false false _ _ true p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b2 b3 b4 b1 n02 n03 n04 n01 n23 n24 (λ p. n12 (sym p)) n34
+          (λ p. n13 (sym p)) (λ p. n14 (sym p)) C0 C2 C3 C4 C1 p02 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false true
+          false false false false false _ _ false p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b2 b0 b1 b3 b4 (λ p. n02 (sym p)) (λ p. n12 (sym p)) n23 n24 n01 n03 n04 n13
+          n14 n34 C0 C1 C3 C4 p01 p03 p04 p13 p14 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true _ true _ _ _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b3 b1 b2 b4 n03 n01 n02 n04 (λ p. n13 (sym p)) (λ p. n23 (sym p))
+          n34 n12 n14 n24 C0 C3 C1 C2 C4 p03 p12
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true true false true _ _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b1 b3 b2 n04 n01 n03 n02 (λ p. n14 (sym p)) (λ p. n34 (sym p))
+          (λ p. n24 (sym p)) n13 n12 (λ p. n23 (sym p)) C0 C4 C1 C3 C2 p04 p13
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true true false false true _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b3 b1 b4 b2 n03 n01 n04 n02 (λ p. n13 (sym p)) n34
+          (λ p. n23 (sym p)) n14 n12 (λ p. n24 (sym p)) C0 C3 C1 C4 C2 p03 p14
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true true false false false true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b2 b3 b1 n04 n02 n03 n01 (λ p. n24 (sym p)) (λ p. n34 (sym p))
+          (λ p. n14 (sym p)) n23 (λ p. n12 (sym p)) (λ p. n13 (sym p)) C0 C4 C2 C3 C1 p04 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true true false false false false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b0 b4 b1 b2 b3 n04 n01 n02 n03 (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n12 n13 n23 C1 C2 C3 p04 p12 p13 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true false false _ true _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b3 b1 b4 b2 n03 n01 n04 n02 (λ p. n13 (sym p)) n34
+          (λ p. n23 (sym p)) n14 n12 (λ p. n24 (sym p)) C0 C3 C1 C4 C2 p03 p14
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true false false _ false _ true _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b3 b2 b4 b1 n03 n02 n04 n01 (λ p. n23 (sym p)) n34
+          (λ p. n13 (sym p)) n24 (λ p. n12 (sym p)) (λ p. n14 (sym p)) C0 C3 C2 C4 C1 p03 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          true false false _ false _ false _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b3 b0 b1 b2 b4 (λ p. n03 (sym p)) (λ p. n13 (sym p)) (λ p. n23 (sym p)) n34
+          n01 n02 n04 n12 n14 n24 C0 C1 C2 C4 p01 p02 p04 p12 p14 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false true true _ _ _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b1 b2 b3 n04 n01 n02 n03 (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n12 n13 n23 C0 C4 C1 C2 C3 p04 p12
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false true false true _ _ _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b1 b3 b2 n04 n01 n03 n02 (λ p. n14 (sym p)) (λ p. n34 (sym p))
+          (λ p. n24 (sym p)) n13 n12 (λ p. n23 (sym p)) C0 C4 C1 C3 C2 p04 p13
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false true false false _ true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b0 b4 b2 b3 b1 n04 n02 n03 n01 (λ p. n24 (sym p)) (λ p. n34 (sym p))
+          (λ p. n14 (sym p)) n23 (λ p. n12 (sym p)) (λ p. n13 (sym p)) C0 C4 C2 C3 C1 p04 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false true false false _ false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b4 b0 b1 b2 b3 (λ p. n04 (sym p)) (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n01 n02 n03 n12 n13 n23 C0 C1 C2 C3 p01 p02 p03 p12 p13 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true true true true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b4 b2 b3 b0 n14 n12 n13 (λ p. n01 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) (λ p. n04 (sym p)) n23 (λ p. n02 (sym p)) (λ p. n03 (sym p)) C1 C4 C2
+          C3 C0 p14 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true true false true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b2 b3 b0 b1 b4 n23 (λ p. n02 (sym p)) (λ p. n12 (sym p)) n24
+          (λ p. n03 (sym p)) (λ p. n13 (sym p)) n34 n01 n04 n14 C0 C1 C4 p23 p01 p04 p14
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true true _ false true _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b3 b2 b4 b0 n13 n12 n14 (λ p. n01 (sym p)) (λ p. n23 (sym p)) n34
+          (λ p. n03 (sym p)) n24 (λ p. n02 (sym p)) (λ p. n04 (sym p)) C1 C3 C2 C4 C0 p13 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true true _ false false _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b1 b3 b0 b2 b4 n13 (λ p. n01 (sym p)) n12 n14 (λ p. n03 (sym p))
+          (λ p. n23 (sym p)) n34 n02 n04 n24 C0 C2 C4 p13 p02 p04 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true false true true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b4 b2 b3 b0 n14 n12 n13 (λ p. n01 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) (λ p. n04 (sym p)) n23 (λ p. n02 (sym p)) (λ p. n03 (sym p)) C1 C4 C2
+          C3 C0 p14 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true false true false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b1 b4 b0 b2 b3 n14 (λ p. n01 (sym p)) n12 n13 (λ p. n04 (sym p))
+          (λ p. n24 (sym p)) (λ p. n34 (sym p)) n02 n03 n23 C0 C2 C3 p14 p02 p03 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true false false _ _ true p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b2 b3 b4 b0 n12 n13 n14 (λ p. n01 (sym p)) n23 n24
+          (λ p. n02 (sym p)) n34 (λ p. n03 (sym p)) (λ p. n04 (sym p)) C1 C2 C3 C4 C0 p12 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false true false false _ _ false p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b2 b0 b1 b3 b4 (λ p. n02 (sym p)) (λ p. n12 (sym p)) n23 n24 n01 n03 n04 n13
+          n14 n34 C0 C1 C3 C4 p01 p03 p04 p13 p14 p34
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false true true true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b4 b2 b3 b0 n14 n12 n13 (λ p. n01 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) (λ p. n04 (sym p)) n23 (λ p. n02 (sym p)) (λ p. n03 (sym p)) C1 C4 C2
+          C3 C0 p14 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false true true false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b1 b4 b0 b2 b3 n14 (λ p. n01 (sym p)) n12 n13 (λ p. n04 (sym p))
+          (λ p. n24 (sym p)) (λ p. n34 (sym p)) n02 n03 n23 C0 C2 C3 p14 p02 p03 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false true false _ true _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b3 b2 b4 b0 n13 n12 n14 (λ p. n01 (sym p)) (λ p. n23 (sym p)) n34
+          (λ p. n03 (sym p)) n24 (λ p. n02 (sym p)) (λ p. n04 (sym p)) C1 C3 C2 C4 C0 p13 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false true false _ false _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b3 b0 b1 b2 b4 (λ p. n03 (sym p)) (λ p. n13 (sym p)) (λ p. n23 (sym p)) n34
+          n01 n02 n04 n12 n14 n24 C0 C1 C2 C4 p01 p02 p04 p12 p14 p24
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false false true true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        disjoint_edges_absurd A b1 b4 b2 b3 b0 n14 n12 n13 (λ p. n01 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) (λ p. n04 (sym p)) n23 (λ p. n02 (sym p)) (λ p. n03 (sym p)) C1 C4 C2
+          C3 C0 p14 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false false true false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b4 b0 b1 b2 b3 (λ p. n04 (sym p)) (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n01 n02 n03 n12 n13 n23 C0 C1 C2 C3 p01 p02 p03 p12 p13 p23
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false false false true _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        triangle_absurd A b2 b3 b0 b1 b4 n23 (λ p. n02 (sym p)) (λ p. n12 (sym p)) n24
+          (λ p. n03 (sym p)) (λ p. n13 (sym p)) n34 n01 n04 n14 C0 C1 C4 p23 p01 p04 p14
+    classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4 false false
+          false false false false false false _ _ p01 p02 p03 p04 p12 p13 p14 p23 p24 p34 =
+        star_absurd A b4 b0 b1 b2 b3 (λ p. n04 (sym p)) (λ p. n14 (sym p)) (λ p. n24 (sym p))
+          (λ p. n34 (sym p)) n01 n02 n03 n12 n13 n23 C0 C1 C2 C3 p01 p02 p03 p12 p13 p23
+
+    -- Lemma 48: under Assumption 1, no five distinct blocks of a slot all have notar-fallback
+    -- certs.
+    pub no_five_notarized_fallback :
+        Assumption1
+        → (b0 b1 b2 b3 b4 : ℕ) → (b0 ≡ b1 → ⊥)
+        → (b0 ≡ b2 → ⊥)
+        → (b0 ≡ b3 → ⊥)
+        → (b0 ≡ b4 → ⊥)
+        → (b1 ≡ b2 → ⊥)
+        → (b1 ≡ b3 → ⊥)
+        → (b1 ≡ b4 → ⊥)
+        → (b2 ≡ b3 → ⊥)
+        → (b2 ≡ b4 → ⊥)
+        → (b3 ≡ b4 → ⊥)
+        → Cert b0
+        → Cert b1
+        → Cert b2
+        → Cert b3
+        → Cert b4
+        → ⊥
+    no_five_notarized_fallback A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3
+          C4 =
+        classify A b0 b1 b2 b3 b4 n01 n02 n03 n04 n12 n13 n14 n23 n24 n34 C0 C1 C2 C3 C4
+          (edge b0 b1) (edge b0 b2) (edge b0 b3) (edge b0 b4) (edge b1 b2) (edge b1 b3) (edge b1 b4)
+          (edge b2 b3) (edge b2 b4) (edge b3 b4) refl refl refl refl refl refl refl refl refl refl
+
+    -- Lemma 48, on lists: distinct blocks of a slot that all have notar-fallback certs number at
+    -- most four.
+    pub certs_le_four :
+        Assumption1 → (bs : List ℕ) → Distinct bs → ((b : ℕ) → Elem b bs → Cert b) → length bs ≤ 4
+    certs_le_four A [] d h = omega
+    certs_le_four A [ b0 ] d h = omega
+    certs_le_four A [ b0, b1 ] d h = omega
+    certs_le_four A [ b0, b1, b2 ] d h = omega
+    certs_le_four A [ b0, b1, b2, b3 ] d h = omega
+    certs_le_four A (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ rest) d h = absurd (
+        no_five_notarized_fallback A b0 b1 b2 b3 b4 (λ p. d.0 (inl p)) (λ p. d.0 (inr (inl p)))
+          (λ p. d.0 (inr (inr (inl p)))) (λ p. d.0 (inr (inr (inr (inl p))))) (λ p. d.1.0 (inl p))
+          (λ p. d.1.0 (inr (inl p))) (λ p. d.1.0 (inr (inr (inl p)))) (λ p. d.1.1.0 (inl p))
+          (λ p. d.1.1.0 (inr (inl p))) (λ p. d.1.1.1.0 (inl p)) (h _ (inl refl))
+          (h _ (inr (inl refl))) (h _ (inr (inr (inl refl)))) (h _ (inr (inr (inr (inl refl)))))
+          (h _ (inr (inr (inr (inr (inl refl)))))))
+
+    -- On lists: a correct node casts notar-fallback votes for at most three distinct
+    -- blocks.
+    pub fallback_votes_le_three :
+        Assumption1
+        → (v : Node) → In v vs
+        → v.correct ≡ true
+        → (bs : List ℕ) → Distinct bs
+        → ((b : ℕ) → Elem b bs → v.signed (notar_fallback_st b) ≡ true)
+        → length bs ≤ 3
+    fallback_votes_le_three A v i c [] d h = omega
+    fallback_votes_le_three A v i c [ b0 ] d h = omega
+    fallback_votes_le_three A v i c [ b0, b1 ] d h = omega
+    fallback_votes_le_three A v i c [ b0, b1, b2 ] d h = omega
+    fallback_votes_le_three A v i c (b0 ∷ b1 ∷ b2 ∷ b3 ∷ rest) d h = absurd (
+        no_four_fallback_votes A v b0 b1 b2 b3 i c
+          (distinct4 b0 b1 b2 b3 (λ p. d.0 (inl p)) (λ p. d.0 (inr (inl p)))
+            (λ p. d.0 (inr (inr (inl p)))) (λ p. d.1.0 (inl p)) (λ p. d.1.0 (inr (inl p)))
+            λ p. d.1.1.0 (inl p))
+          (h _ (inl refl)) (h _ (inr (inl refl))) (h _ (inr (inr (inl refl))))
+          (h _ (inr (inr (inr (inl refl))))))
+
+    -- So the signer's budgets hold: three notar-fallback vote keys and four notar-fallback
+    -- approval keys (`Keys.capacity`), which `Keys.keys_suffice` needs.
+    pub fallback_votes_fit :
+        Assumption1
+        → (v : Node) → In v vs
+        → v.correct ≡ true
+        → (bs : List ℕ) → Distinct bs
+        → ((b : ℕ) → Elem b bs → v.signed (notar_fallback_st b) ≡ true)
+        → length bs ≤ capacity notar_fallback_vote
+    fallback_votes_fit A v i c bs d h = fallback_votes_le_three A v i c bs d h
+
+    pub fallback_approvals_fit :
+        Assumption1
+        → (bs : List ℕ) → Distinct bs
+        → ((b : ℕ) → Elem b bs → Cert b)
+        → length bs ≤ capacity notar_fallback_approval
+    fallback_approvals_fit A bs d h = certs_le_four A bs d h
+
+    -- ---- The signer's notar-fallback keys
+
+    -- Whether `b` has a notar-fallback cert, as a test.
+    abbrev pub certified : ℕ → Bool
+    certified b =
+        ltb (3 * total vs)
+          (suc (5 * stake_of (λ u. u.signed (notar_st b) || u.signed (notar_fallback_st b)) vs))
+
+    certified_cert : (b : ℕ) → certified b ≡ true → Cert b
+    certified_cert b e = omega ((ltb-eq-true_iff _ _).0 e)
+
+    -- A correct validator's signer, asked only for notar-fallback votes the validator casts, never
+    -- refuses one. Its requests may repeat a block, which signs with the same key.
+    pub fallback_votes_never_refused :
+        Assumption1
+        → (v : Node) → In v vs
+        → v.correct ≡ true
+        → (rs : List Request)
+        → ((r : Request)
+            → Elem r rs
+            → r.0 ≡ notar_fallback_vote
+            → v.signed (notar_fallback_st r.1) ≡ true)
+        → (r : Request) (w : quantumglow.Keys.Used) → Elem (r, w) (refusals (λ j. none) rs)
+        → r.0 ≡ notar_fallback_vote
+        → ⊥
+    fallback_votes_never_refused A v i c rs h =
+        let p : Request → Bool = λ r. v.signed (notar_fallback_st r.1) in
+        let d = values (λ r. r.1) p rs in
+        never_refused notar_fallback_vote d.0 rs refl
+          (fallback_votes_fit A v i c d.0 d.1
+            λ b m. let x = d.3 b m in subst (λ y. v.signed (notar_fallback_st y) ≡ true) x.3 x.2)
+          λ r m rk. d.2 r m (h r m rk)
+
+    -- Likewise for notar-fallback approvals, if the validator asks to approve only blocks with
+    -- notar-fallback certs: a correct node approves only certs it recorded, whose signatures
+    -- exist.
+    pub fallback_approvals_never_refused :
+        Assumption1
+        → (rs : List Request)
+        → ((r : Request) → Elem r rs → r.0 ≡ notar_fallback_approval → certified r.1 ≡ true)
+        → (r : Request) (w : quantumglow.Keys.Used) → Elem (r, w) (refusals (λ j. none) rs)
+        → r.0 ≡ notar_fallback_approval
+        → ⊥
+    fallback_approvals_never_refused A rs h =
+        let p : Request → Bool = λ r. certified r.1 in
+        let d = values (λ r. r.1) p rs in
+        never_refused notar_fallback_approval d.0 rs refl
+          (fallback_approvals_fit A d.0 d.1
+            λ b m. let x = d.3 b m in certified_cert b (subst (λ y. certified y ≡ true) x.3 x.2))
+          λ r m rk. d.2 r m (h r m rk)

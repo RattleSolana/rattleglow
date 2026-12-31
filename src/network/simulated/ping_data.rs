@@ -22,6 +22,11 @@
 //! let ping_b2z = get_ping(berlin.id, zurich.id);
 //! ```
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "simulated network for tests and simulations"
+)]
+
 use std::fs::File;
 use std::sync::LazyLock;
 
@@ -167,6 +172,7 @@ fn get_index(source: usize, destination: usize) -> usize {
 }
 
 impl PingServer {
+    /// Returns the latitude and longitude of the server.
     pub fn coordinates(&self) -> (f64, f64) {
         (self.latitude, self.longitude)
     }

@@ -7,8 +7,10 @@
 //!
 //! Currently three major simulations are implemented:
 //! 1. Bandwidth (Rotor, workload per node, maximum supported throughput)
-//! 2. Latency (all stages of Alpenglow)
+//! 2. Latency (all stages of Alpenglow, and Quantumglow against Alpenglow in one model)
 //! 3. Rotor robustness (Rotor, 40% crash, 20% byzantine)
+//!
+//! With `--quantumglow`, only the Quantumglow latency comparison runs.
 //!
 //! For parallelization of these simulations, [`rayon`] is used in most places.
 //!
@@ -31,6 +33,10 @@
 //! Further, the global constants [`SAMPLING_STRATEGIES`], [`MAX_BANDWIDTHS`],
 //! and [`SHRED_COMBINATIONS`] control the parameters for some tests.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "local tool working on its own inputs"
+)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
 mod alpenglow;
@@ -38,6 +44,7 @@ mod binomial;
 mod discrete_event_simulator;
 mod plot;
 mod pyjama;
+mod quantumglow;
 mod quorum_robustness;
 mod rotor;
 mod ryse;
@@ -117,12 +124,23 @@ const SHRED_COMBINATIONS: [(usize, usize); 1] = [
 /// Alpenglow protocol simulations.
 #[derive(Debug, Parser)]
 #[command(version, about)]
-struct Args {}
+struct Args {
+    /// Runs only the Quantumglow latency comparison, on Solana's stake distribution.
+    #[arg(long)]
+    quantumglow: bool,
+    /// Number of sampled slots per variant in the Quantumglow latency comparison.
+    #[arg(long, default_value_t = 100)]
+    quantumglow_runs: u64,
+}
 
 fn main() -> Result<()> {
-    Args::parse();
+    let args = Args::parse();
 
     logging::enable_logforth();
+
+    if args.quantumglow {
+        return run_quantumglow_comparison(args.quantumglow_runs);
+    }
 
     crate::ryse::run_robustness_tests();
     crate::pyjama::run_robustness_tests();
@@ -442,25 +460,7 @@ fn run_tests<
     }
 
     if RUN_LATENCY_TESTS {
-        let validators_with_pings = validators_with_ping_data
-            .iter()
-            .map(|(v, _)| v.clone())
-            .collect::<Vec<_>>();
-        let total_stake: Stake = validators_with_pings.iter().map(|v| v.stake).sum();
-        let leader_bandwidth = 10_000_000_000; // 10 Gbps
-        let min_bandwidth = 1_000_000_000; // 1 Gbps
-        let bandwidths = validators_with_pings
-            .iter()
-            .map(|v| {
-                ((v.stake.inner() as f64 / total_stake.inner() as f64
-                    * (validators_with_pings.len() as u64 * leader_bandwidth) as f64)
-                    .round() as u64)
-                    .max(min_bandwidth)
-            })
-            .collect();
-        let environment =
-            SimulationEnvironment::from_validators_with_ping_data(validators_with_ping_data)
-                .with_bandwidths(leader_bandwidth, bandwidths);
+        let environment = latency_environment(validators_with_ping_data);
 
         // Derive quorum sizes from the samplers so params stay consistent.
         let rotor_quorum_size = rotor_sampler.quorum_size();
@@ -552,6 +552,24 @@ fn run_tests<
         }
         engine.stats().write_to_csv(csv_path, &params)?;
         // }
+
+        // Quantumglow against Alpenglow, in one model, with random leaders
+        quantumglow::run_comparison(
+            &environment,
+            || {
+                RotorInstanceBuilder::new(
+                    ping_leader_sampler.clone(),
+                    ping_rotor_sampler.clone(),
+                    RotorParams::new(n, k, 40),
+                )
+            },
+            10,
+            &PathBuf::from("data")
+                .join("output")
+                .join("simulations")
+                .join("latency"),
+            &format!("{distribution_name}-{sampling_strat}-{n}-{k}"),
+        )?;
 
         // latency experiments with fixed leaders
         let cities = if distribution_name == "solana" {
@@ -646,6 +664,68 @@ fn run_tests<
         // }
     }
 
+    Ok(())
+}
+
+/// Builds the environment of the latency simulations: ping data, and bandwidth in
+/// proportion to stake, between 1 Gbps and the leader's 10 Gbps per validator on average.
+fn latency_environment(
+    validators_with_ping_data: &[(ValidatorInfo, &'static PingServer)],
+) -> SimulationEnvironment {
+    let validators_with_pings = validators_with_ping_data
+        .iter()
+        .map(|(v, _)| v.clone())
+        .collect::<Vec<_>>();
+    let total_stake: Stake = validators_with_pings.iter().map(|v| v.stake).sum();
+    let leader_bandwidth = 10_000_000_000; // 10 Gbps
+    let min_bandwidth = 1_000_000_000; // 1 Gbps
+    let bandwidths = validators_with_pings
+        .iter()
+        .map(|v| {
+            ((v.stake.inner() as f64 / total_stake.inner() as f64
+                * (validators_with_pings.len() as u64 * leader_bandwidth) as f64)
+                .round() as u64)
+                .max(min_bandwidth)
+        })
+        .collect();
+    SimulationEnvironment::from_validators_with_ping_data(validators_with_ping_data)
+        .with_bandwidths(leader_bandwidth, bandwidths)
+}
+
+/// Runs only the Quantumglow latency comparison: Solana's stake distribution, stake-weighted
+/// sampling, 64 shreds per slice of which 32 suffice, 40 slices per block.
+fn run_quantumglow_comparison(runs: u64) -> Result<()> {
+    const SHREDS: usize = 64;
+    let (_, mut validators_and_ping_servers) = validators_from_validator_data(&VALIDATOR_DATA);
+    validators_and_ping_servers.sort_by_key(|(v, _)| Reverse(v.stake));
+    for (i, (v, _)) in validators_and_ping_servers.iter_mut().enumerate() {
+        v.id = ValidatorIndex::new(i as u64);
+    }
+    let validators: Vec<ValidatorInfo> = validators_and_ping_servers
+        .iter()
+        .map(|(v, _)| v.clone())
+        .collect();
+    let environment = latency_environment(&validators_and_ping_servers);
+    info!(
+        "quantumglow latency comparison: {} validators, {runs} runs per variant",
+        validators.len()
+    );
+    quantumglow::run_comparison(
+        &environment,
+        || {
+            RotorInstanceBuilder::new(
+                StakeWeightedSampler::new(validators.clone()),
+                StakeWeightedSampler::new(validators.clone()).into_quorum_strategy(SHREDS),
+                RotorParams::new(SHREDS / 2, SHREDS, 40),
+            )
+        },
+        runs,
+        &PathBuf::from("data")
+            .join("output")
+            .join("simulations")
+            .join("latency"),
+        &format!("solana-stake_weighted-{}-{SHREDS}", SHREDS / 2),
+    )?;
     Ok(())
 }
 

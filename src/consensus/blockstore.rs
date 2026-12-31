@@ -3,23 +3,24 @@
 
 //! Data structure holding blocks for each slot.
 
+mod block_commitments;
 mod slot_block_data;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use log::debug;
+use log::{debug, trace, warn};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::Sender;
 
+use self::block_commitments::{CommitmentInsertion, SlotCommitments};
 pub use self::slot_block_data::AddShredError;
 use self::slot_block_data::SlotBlockData;
 use crate::consensus::blockstore::slot_block_data::BlockData;
+use crate::consensus::{ValidatedVote, Vote};
 use crate::crypto::merkle::{BlockHash, DoubleMerkleProof, SliceRoot};
-use crate::shredder::{
-    RegularShredder, ShredIndex, ShredderPool, SliceCommitment, TOTAL_SHREDS, ValidatedShred,
-};
+use crate::shredder::{RegularShredder, ShredIndex, ShredderPool, TOTAL_SHREDS, ValidatedShred};
 use crate::types::{SliceIndex, SlicePayload};
 use crate::{Block, BlockId, Slot};
 
@@ -30,7 +31,12 @@ pub enum BlockstoreEvent {
     /// First valid shred of the leader's block was received for the slot.
     FirstShred(Slot),
     /// New (complete) block was received in blockstore.
-    Block { slot: Slot, block_info: BlockInfo },
+    Block {
+        /// Slot of the block.
+        slot: Slot,
+        /// Hash and parent of the block.
+        block_info: BlockInfo,
+    },
     /// Blockstore detected an invalid block from the leader for this slot.
     InvalidBlock(Slot),
 }
@@ -67,36 +73,84 @@ impl From<&Block> for BlockInfo {
 #[async_trait]
 #[cfg_attr(test, mockall::automock)]
 pub trait Blockstore {
+    /// Stores a shred received through block dissemination.
+    ///
+    /// Returns the block's [`BlockInfo`] if the shred completed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddShredError::Duplicate`] for a position already holding a shred,
+    /// [`AddShredError::InvalidShred`] for a shred that does not fit the block, and
+    /// [`AddShredError::InvalidSlice`] if the slice or block it completes is not valid,
+    /// which flags the leader as misbehaving.
     async fn add_shred_from_dissemination(
         &mut self,
         shred: ValidatedShred,
     ) -> Result<Option<BlockInfo>, AddShredError>;
+
+    /// Stores a shred received through repair for the block with the given `hash`.
+    ///
+    /// Returns the block's [`BlockInfo`] if the shred completed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddShredError::Duplicate`] for a position already holding a shred,
+    /// [`AddShredError::InvalidShred`] for a shred that does not fit the block, and
+    /// [`AddShredError::InvalidSlice`] if the slice or block it completes is not valid,
+    /// which flags the leader as misbehaving.
     async fn add_shred_from_repair(
         &mut self,
         hash: BlockHash,
         shred: ValidatedShred,
     ) -> Result<Option<BlockInfo>, AddShredError>;
+
+    /// Stores a slice this node produced as leader, along with its shreds.
+    ///
+    /// Returns the block's [`BlockInfo`] if the slice completed it.
     async fn add_own_slice(
         &mut self,
         payload: SlicePayload,
         shreds: Box<[ValidatedShred; TOTAL_SHREDS]>,
     ) -> Option<BlockInfo>;
+
+    /// Flags the leader of `slot` as misbehaving.
     async fn flag_leader_misbehavior(&mut self, slot: Slot);
+
+    /// Adds a copy of the leader's block commitment, received through relay `position`.
+    async fn add_block_commitment(&mut self, vote: ValidatedVote, position: u16);
+
+    /// Forgets the block commitments of slots before `slot`.
+    fn prune_commitments(&mut self, slot: Slot);
+
+    /// Returns `true` iff a copy of the leader's commitment to `hash` through `position`
+    /// would add nothing.
+    fn knows_block_commitment(&self, slot: Slot, hash: &BlockHash, position: u16) -> bool;
+
+    /// Returns the hash of the block received through dissemination for `slot`, if any.
     #[expect(
         clippy::needless_lifetimes,
         reason = "explicit lifetime is required by mockall::automock"
     )]
     fn disseminated_block_hash<'a>(&'a self, slot: Slot) -> Option<&'a BlockHash>;
+
+    /// Returns the complete block with the given ID, if known.
     fn get_block<'a>(&'a self, block_id: &BlockId) -> Option<&'a Block>;
+
+    /// Returns the index of the block's last slice, if known.
     fn get_last_slice_index(&self, block_id: &BlockId) -> Option<SliceIndex>;
+
+    /// Returns the Merkle root of the block's `slice`, if any of its shreds is stored.
     fn get_slice_root(&self, block_id: &BlockId, slice: SliceIndex) -> Option<SliceRoot>;
-    fn cached_commitment(&self, slot: Slot, slice: SliceIndex) -> Option<SliceCommitment>;
+
+    /// Returns the stored shred at the given position of the block, if any.
     fn get_shred<'a>(
         &'a self,
         block_id: &BlockId,
         slice_index: SliceIndex,
         shred_index: ShredIndex,
     ) -> Option<&'a ValidatedShred>;
+
+    /// Creates a proof that the block's `slice_index` slice root is in its block hash.
     fn create_double_merkle_proof(
         &self,
         block_id: &BlockId,
@@ -115,6 +169,13 @@ pub struct BlockstoreImpl {
     shredders: ShredderPool<RegularShredder>,
     /// Event channel for sending notifications to Votor.
     votor_channel: Sender<BlockstoreEvent>,
+    /// The leader's block commitments received per slot, from `commitments_pruned_before` on.
+    commitments: BTreeMap<Slot, SlotCommitments>,
+    /// First slot whose commitments are still kept, see [`Blockstore::prune_commitments`].
+    commitments_pruned_before: Slot,
+    /// Through how many relay positions a block's commitment has to arrive, see
+    /// [`Self::with_commitment_threshold`].
+    commitment_threshold: usize,
 }
 
 impl BlockstoreImpl {
@@ -130,12 +191,51 @@ impl BlockstoreImpl {
             block_data: BTreeMap::new(),
             shredders: ShredderPool::with_size(1),
             votor_channel,
+            commitments: BTreeMap::new(),
+            commitments_pruned_before: Slot::genesis(),
+            commitment_threshold: 0,
         }
+    }
+
+    /// Makes the blockstore hold back [`BlockstoreEvent::Block`] for a block received
+    /// from others until the leader's commitment to it arrived through `threshold`
+    /// different relay positions (white paper v1.2, Definition 53).
+    ///
+    /// The default threshold of 0 sends the event as soon as the block is reconstructed.
+    /// Blocks the node produced itself are never held back.
+    #[must_use]
+    pub const fn with_commitment_threshold(mut self, threshold: usize) -> Self {
+        self.commitment_threshold = threshold;
+        self
     }
 
     /// Deletes everything before the given `slot` from the blockstore.
     pub fn prune(&mut self, slot: Slot) {
         self.block_data = self.block_data.split_off(&slot);
+        self.prune_commitments(slot);
+    }
+
+    /// Sends the event for a block received from others, unless it lacks commitments.
+    ///
+    /// Returns the block's [`BlockInfo`] for a block event, held back or not.
+    async fn send_received_block_event(&mut self, event: BlockstoreEvent) -> Option<BlockInfo> {
+        let threshold = self.commitment_threshold;
+        // NOTE: Blocks of slots whose commitments were pruned are long decided.
+        if let BlockstoreEvent::Block { slot, block_info } = &event
+            && threshold > 0
+            && *slot >= self.commitments_pruned_before
+        {
+            let commitments = self.commitments.entry(*slot).or_default();
+            if !commitments.is_committed(&block_info.hash, threshold) {
+                trace!(
+                    "block {} in slot {slot} waits for the leader's commitment",
+                    block_info.hash.short_hex()
+                );
+                commitments.wait_for_commitments(block_info.clone());
+                return Some(block_info.clone());
+            }
+        }
+        self.send_blockstore_event(event).await
     }
 
     async fn send_blockstore_event(&self, event: BlockstoreEvent) -> Option<BlockInfo> {
@@ -259,11 +359,11 @@ impl Blockstore for BlockstoreImpl {
             .slot_data_mut(slot)
             .add_shred_from_dissemination(shred, &mut shredder)
         {
-            Ok(Some(event)) => Ok(self.send_blockstore_event(event).await),
+            Ok(Some(event)) => Ok(self.send_received_block_event(event).await),
             Ok(None) => Ok(None),
-            Err(err @ (AddShredError::Equivocation | AddShredError::InvalidShred)) => {
+            Err(AddShredError::InvalidSlice) => {
                 self.flag_leader_misbehavior(slot).await;
-                Err(err)
+                Err(AddShredError::InvalidSlice)
             }
             Err(e) => Err(e),
         }
@@ -274,7 +374,6 @@ impl Blockstore for BlockstoreImpl {
     /// This shred is stored in a spot associated with the given block`hash`.
     /// For shreds obtained through block dissemination,
     /// [`Blockstore::add_shred_from_dissemination`] should be used instead.
-    /// Compared to that function, this one does not check for leader equivocation.
     ///
     /// Reconstructs the corresponding slice and block if possible and necessary.
     /// If the added shred belongs to last slice, deletes later slices and their shreds.
@@ -296,14 +395,11 @@ impl Blockstore for BlockstoreImpl {
         let result = self
             .slot_data_mut(slot)
             .add_shred_from_repair(hash, shred, &mut shredder);
-        if matches!(
-            result,
-            Err(AddShredError::Equivocation | AddShredError::InvalidShred)
-        ) {
+        if matches!(result, Err(AddShredError::InvalidSlice)) {
             self.flag_leader_misbehavior(slot).await;
         }
         match result? {
-            Some(event) => Ok(self.send_blockstore_event(event).await),
+            Some(event) => Ok(self.send_received_block_event(event).await),
             None => Ok(None),
         }
     }
@@ -345,6 +441,66 @@ impl Blockstore for BlockstoreImpl {
             self.send_blockstore_event(BlockstoreEvent::InvalidBlock(slot))
                 .await;
         }
+    }
+
+    /// Adds a copy of the leader's block commitment, received through relay `position`.
+    ///
+    /// The commitment has to be a notarization vote of the slot's leader, others are
+    /// ignored. Sends the [`BlockstoreEvent::Block`] for a block that waited for it, if it
+    /// now has enough commitments. A commitment to another block than an earlier one
+    /// proves that the leader equivocated, which flags the leader as misbehaving.
+    async fn add_block_commitment(&mut self, vote: ValidatedVote, position: u16) {
+        let Vote::Notar(vote) = vote.into_vote() else {
+            return;
+        };
+        let slot = vote.slot();
+        if slot < self.commitments_pruned_before {
+            return;
+        }
+        let threshold = self.commitment_threshold;
+        let commitments = self.commitments.entry(slot).or_default();
+        let insertion = commitments.insert(vote, position, threshold);
+        if insertion == CommitmentInsertion::Equivocation(true)
+            && let Some((first, second)) = commitments.equivocation_proof()
+        {
+            warn!(
+                "leader of slot {slot} committed to blocks {} and {}",
+                first.block_hash().short_hex(),
+                second.block_hash().short_hex()
+            );
+        }
+        match insertion {
+            CommitmentInsertion::Counted(Some(block_info)) => {
+                self.send_blockstore_event(BlockstoreEvent::Block { slot, block_info })
+                    .await;
+            }
+            CommitmentInsertion::Counted(None) | CommitmentInsertion::Duplicate => {}
+            CommitmentInsertion::Equivocation(_) => self.flag_leader_misbehavior(slot).await,
+        }
+    }
+
+    /// Forgets the block commitments of slots before `slot`, and ignores any added later.
+    ///
+    /// Blocks of those slots no longer wait for commitments.
+    fn prune_commitments(&mut self, slot: Slot) {
+        if slot > self.commitments_pruned_before {
+            self.commitments_pruned_before = slot;
+            self.commitments = self.commitments.split_off(&slot);
+        }
+    }
+
+    /// Returns `true` iff a copy of the leader's commitment to `hash` through `position`
+    /// would add nothing, so the caller can drop it without verifying or forwarding it.
+    ///
+    /// That is the case if the same copy was added before, the slot already holds proof
+    /// that its leader equivocated between two other blocks, or the slot was pruned.
+    fn knows_block_commitment(&self, slot: Slot, hash: &BlockHash, position: u16) -> bool {
+        if slot < self.commitments_pruned_before {
+            return true;
+        }
+        self.commitments
+            .get(&slot)
+            .is_some_and(|commitments| commitments.knows(hash, position))
     }
 
     /// Gives the disseminated block hash for a given `slot`, if any.
@@ -397,18 +553,6 @@ impl Blockstore for BlockstoreImpl {
             .map(|s| s.slice_root().clone())
     }
 
-    /// Cached [`SliceCommitment`] for the slice if we have one.
-    ///
-    /// Lets the dissemination path short-circuit verification for the same slice.
-    /// This is also what allows us to detect leader equivocation.
-    fn cached_commitment(&self, slot: Slot, slice: SliceIndex) -> Option<SliceCommitment> {
-        self.slot_data(slot)?
-            .disseminated
-            .commitment_cache
-            .get(&slice)
-            .copied()
-    }
-
     /// Gives reference to stored shred for given `block_id`, `slice_index` and `shred_index`.
     ///
     /// Returns `None` if blockstore does not hold that shred.
@@ -425,7 +569,8 @@ impl Blockstore for BlockstoreImpl {
 
     /// Generates a Merkle proof for the given `slice_index` of the given `block_id`.
     ///
-    /// Returns `None` if blockstore does not hold that block yet.
+    /// Returns `None` if blockstore does not hold that block yet,
+    /// or the block has no slice with that index.
     fn create_double_merkle_proof(
         &self,
         block_id: &BlockId,
@@ -433,7 +578,8 @@ impl Blockstore for BlockstoreImpl {
     ) -> Option<DoubleMerkleProof> {
         let block_data = self.get_block_data(block_id)?;
         let tree = block_data.double_merkle_tree.as_ref()?;
-        Some(tree.create_proof(slice_index.inner()))
+        // SAFETY: the index can come from a peer's repair request
+        (slice_index.inner() < tree.num_leaves()).then(|| tree.create_proof(slice_index.inner()))
     }
 }
 
@@ -443,26 +589,23 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::consensus::NotarVote;
     use crate::crypto::merkle::DoubleMerkleTree;
-    use crate::crypto::signature::SecretKey;
     use crate::shredder::{DATA_SHREDS, RegularShredder, Shredder, TOTAL_SHREDS};
     use crate::test_utils::{create_random_block, create_random_shredded_block};
     use crate::types::{Slice, SliceIndex, SlicePayload};
 
     struct TestContext {
-        sk: SecretKey,
         blockstore: BlockstoreImpl,
         _rx: mpsc::Receiver<BlockstoreEvent>,
     }
 
     fn setup() -> TestContext {
-        let sk = SecretKey::new(&mut rand::rng());
-        let (tx, _rx) = mpsc::channel(1000);
+        let (tx, rx) = mpsc::channel(1000);
         let blockstore = BlockstoreImpl::new(tx);
         TestContext {
-            sk,
             blockstore,
-            _rx,
+            _rx: rx,
         }
     }
 
@@ -477,11 +620,8 @@ mod tests {
         }
     }
 
-    fn shred_as_leader(
-        slice: Slice,
-        sk: &SecretKey,
-    ) -> (SlicePayload, [ValidatedShred; TOTAL_SHREDS]) {
-        let shreds = RegularShredder::default().shred(&slice, sk).unwrap();
+    fn shred_as_leader(slice: Slice) -> (SlicePayload, [ValidatedShred; TOTAL_SHREDS]) {
+        let shreds = RegularShredder::default().shred(&slice).unwrap();
         let (_header, payload) = slice.deconstruct();
         (payload, shreds)
     }
@@ -493,7 +633,7 @@ mod tests {
         assert!(ctx.blockstore.slot_data(slot).is_none());
 
         // generate single-slice block
-        let (block_hash, _, shreds) = create_random_shredded_block(slot, 1, &ctx.sk);
+        let (block_hash, _, shreds) = create_random_shredded_block(slot, 1);
         let block_id = (slot, block_hash);
 
         let slice_hash = shreds[0][0].slice_root();
@@ -532,7 +672,7 @@ mod tests {
         assert!(ctx.blockstore.slot_data(slot).is_none());
 
         // generate two-slice block
-        let (_hash, _tree, slices) = create_random_shredded_block(slot, 2, &ctx.sk);
+        let (_hash, _tree, slices) = create_random_shredded_block(slot, 2);
 
         // first slice is not enough
         for shred in slices[0].clone() {
@@ -556,7 +696,7 @@ mod tests {
         assert!(ctx.blockstore.slot_data(slot).is_none());
 
         // generate and shred two slices
-        let (block_hash, _tree, slices) = create_random_shredded_block(slot, 2, &ctx.sk);
+        let (block_hash, _tree, slices) = create_random_shredded_block(slot, 2);
 
         // first slice is not enough
         for shred in slices[0].clone().into_iter().take(DATA_SHREDS) {
@@ -588,7 +728,7 @@ mod tests {
         assert!(ctx.blockstore.disseminated_block_hash(slot).is_none());
 
         // generate a single slice for slot 0
-        let (_hash, _tree, slices) = create_random_shredded_block(slot, 1, &ctx.sk);
+        let (_hash, _tree, slices) = create_random_shredded_block(slot, 1);
 
         // insert shreds in reverse order
         for shred in slices[0].clone().into_iter().rev() {
@@ -606,7 +746,7 @@ mod tests {
         assert!(ctx.blockstore.disseminated_block_hash(slot).is_none());
 
         // generate a larger block for slot 0
-        let (_hash, _tree, slices) = create_random_shredded_block(slot, 4, &ctx.sk);
+        let (_hash, _tree, slices) = create_random_shredded_block(slot, 4);
         assert_eq!(ctx.blockstore.stored_slices_for_slot(slot), 0);
 
         // insert just enough shreds to reconstruct slice 0 (from beginning)
@@ -660,7 +800,7 @@ mod tests {
         assert!(ctx.blockstore.disseminated_block_hash(slot).is_none());
 
         // generate two slices for slot 0
-        let (_hash, _tree, slices) = create_random_shredded_block(slot, 2, &ctx.sk);
+        let (_hash, _tree, slices) = create_random_shredded_block(slot, 2);
 
         // second slice alone is not enough
         for shred in slices[0].clone() {
@@ -690,7 +830,7 @@ mod tests {
     async fn duplicate_shreds() -> Result<()> {
         let mut ctx = setup();
         let slot = Slot::genesis().next();
-        let (_hash, _tree, slices) = create_random_shredded_block(slot, 1, &ctx.sk);
+        let (_hash, _tree, slices) = create_random_shredded_block(slot, 1);
 
         // inserting single shred should not throw errors
         let res = ctx
@@ -723,27 +863,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dissemination_equivocation() -> Result<()> {
-        let sk = SecretKey::new(&mut rand::rng());
+    async fn conflicting_shreds_are_no_evidence() -> Result<()> {
         let (tx, mut rx) = mpsc::channel(1000);
         let mut blockstore = BlockstoreImpl::new(tx);
         let slot = Slot::genesis().next();
 
-        // disseminate two distinct blocks for the same slot
-        let (_h0, _t0, slices0) = create_random_shredded_block(slot, 1, &sk);
-        let (_h1, _t1, slices1) = create_random_shredded_block(slot, 1, &sk);
+        // shreds of two distinct blocks, at different positions of one slice:
+        // without signatures, a byzantine relay can send either
+        let (_h0, _t0, slices0) = create_random_shredded_block(slot, 1);
+        let (_h1, _t1, slices1) = create_random_shredded_block(slot, 1);
         blockstore
             .add_shred_from_dissemination(slices0[0][0].clone())
             .await?;
         let res = blockstore
+            .add_shred_from_dissemination(slices1[0][1].clone())
+            .await;
+        assert_eq!(res, Ok(None));
+        assert_eq!(count_invalid_block_events(&mut rx, slot), 0);
+
+        // a second shred at a position holding one is a duplicate
+        let res = blockstore
             .add_shred_from_dissemination(slices1[0][0].clone())
             .await;
+        assert_eq!(res, Err(AddShredError::Duplicate));
 
-        // equivocation detected, Votor should be notified
-        assert_eq!(res, Err(AddShredError::Equivocation));
+        // flagging the leader notifies Votor once
+        blockstore.flag_leader_misbehavior(slot).await;
         assert_eq!(count_invalid_block_events(&mut rx, slot), 1);
-
-        // idempotent: later misbehavior does not re-notify
         blockstore.flag_leader_misbehavior(slot).await;
         assert_eq!(count_invalid_block_events(&mut rx, slot), 0);
 
@@ -752,14 +898,13 @@ mod tests {
 
     #[tokio::test]
     async fn repair_conflicting_block_not_flagged_as_equivocation() -> Result<()> {
-        let sk = SecretKey::new(&mut rand::rng());
         let (tx, mut rx) = mpsc::channel(1000);
         let mut blockstore = BlockstoreImpl::new(tx);
         let slot = Slot::genesis().next();
 
         // see different blocks from dissemination and repair
-        let (_h0, _t0, slices0) = create_random_shredded_block(slot, 1, &sk);
-        let (hash, _t1, slices1) = create_random_shredded_block(slot, 1, &sk);
+        let (_h0, _t0, slices0) = create_random_shredded_block(slot, 1);
+        let (hash, _t1, slices1) = create_random_shredded_block(slot, 1);
         blockstore
             .add_shred_from_dissemination(slices0[0][0].clone())
             .await?;
@@ -782,9 +927,9 @@ mod tests {
         let block2_slot = block1_slot.next();
         let block3_slot = block2_slot.next();
         let future_slot = block3_slot.next();
-        let block0 = create_random_shredded_block(block0_slot, 1, &ctx.sk);
-        let block1 = create_random_shredded_block(block1_slot, 1, &ctx.sk);
-        let block2 = create_random_shredded_block(block2_slot, 1, &ctx.sk);
+        let block0 = create_random_shredded_block(block0_slot, 1);
+        let block1 = create_random_shredded_block(block1_slot, 1);
+        let block2 = create_random_shredded_block(block2_slot, 1);
         let blockstore = &mut ctx.blockstore;
 
         // insert shreds
@@ -842,7 +987,6 @@ mod tests {
     }
 
     async fn check_own_slice_matches_dissemination(num_slices: usize) -> Result<()> {
-        let sk = SecretKey::new(&mut rand::rng());
         let slot = Slot::genesis().next();
         let slices = create_random_block(slot, num_slices);
 
@@ -850,7 +994,7 @@ mod tests {
         let (dissem_tx, _dissem_rx) = mpsc::channel(1000);
         let mut dissem = BlockstoreImpl::new(dissem_tx);
         for slice in &slices {
-            let shreds = RegularShredder::default().shred(slice, &sk).unwrap();
+            let shreds = RegularShredder::default().shred(slice).unwrap();
             for shred in shreds {
                 add_shred_ignore_duplicate(&mut dissem, shred).await?;
             }
@@ -863,7 +1007,7 @@ mod tests {
         let mut completed = None;
         for slice in slices {
             let is_last = slice.is_last;
-            let (payload, shreds) = shred_as_leader(slice, &sk);
+            let (payload, shreds) = shred_as_leader(slice);
             let block_info = own.add_own_slice(payload, Box::new(shreds)).await;
             // only the last slice completes the block
             assert_eq!(block_info.is_some(), is_last);
@@ -904,6 +1048,165 @@ mod tests {
         assert_eq!(first_shreds, 1, "expected exactly one FirstShred event");
         assert_eq!(blocks, 1, "expected exactly one Block event");
 
+        Ok(())
+    }
+
+    /// Drains the received events.
+    fn drain(rx: &mut mpsc::Receiver<BlockstoreEvent>) -> Vec<BlockstoreEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn commitment(slot: Slot, hash: &BlockHash) -> ValidatedVote {
+        // a fresh signer each time, so that equivocating commitments can be signed
+        let signer = crate::test_utils::test_ax_signer(0);
+        let own_id = crate::ValidatorIndex::new(0);
+        let vote = NotarVote::new(slot, hash.clone(), &signer, own_id).unwrap();
+        ValidatedVote::new_unchecked(Vote::Notar(vote))
+    }
+
+    fn is_block_event(event: &BlockstoreEvent, hash: &BlockHash) -> bool {
+        matches!(event, BlockstoreEvent::Block { block_info, .. } if &block_info.hash == hash)
+    }
+
+    #[tokio::test]
+    async fn block_event_waits_for_commitments() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let mut blockstore = BlockstoreImpl::new(tx).with_commitment_threshold(3);
+        let slot = Slot::new(1);
+        let (block_hash, _, shreds) = create_random_shredded_block(slot, 1);
+
+        // the block is reconstructed, but not yet emitted
+        for shred in &shreds[0] {
+            add_shred_ignore_duplicate(&mut blockstore, shred.clone()).await?;
+        }
+        assert!(blockstore.disseminated_block_hash(slot).is_some());
+        let events = drain(&mut rx);
+        assert!(
+            !events
+                .iter()
+                .any(|event| is_block_event(event, &block_hash))
+        );
+
+        // two commitments are not enough, and a repeated position does not count
+        blockstore
+            .add_block_commitment(commitment(slot, &block_hash), 0)
+            .await;
+        blockstore
+            .add_block_commitment(commitment(slot, &block_hash), 5)
+            .await;
+        blockstore
+            .add_block_commitment(commitment(slot, &block_hash), 5)
+            .await;
+        assert!(drain(&mut rx).is_empty());
+
+        // the third releases the block
+        blockstore
+            .add_block_commitment(commitment(slot, &block_hash), 9)
+            .await;
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert!(is_block_event(&events[0], &block_hash));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn committed_block_emitted_on_reconstruction() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let mut blockstore = BlockstoreImpl::new(tx).with_commitment_threshold(1);
+        let slot = Slot::new(1);
+        let (block_hash, _, shreds) = create_random_shredded_block(slot, 1);
+        blockstore
+            .add_block_commitment(commitment(slot, &block_hash), 0)
+            .await;
+        for shred in &shreds[0] {
+            add_shred_ignore_duplicate(&mut blockstore, shred.clone()).await?;
+        }
+        let events = drain(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|event| is_block_event(event, &block_hash))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn future_commitment_does_not_hide_earlier_slots() -> Result<()> {
+        let (tx, _rx) = mpsc::channel(1000);
+        let mut blockstore = BlockstoreImpl::new(tx).with_commitment_threshold(3);
+        let hash = BlockHash::from(crate::crypto::Hash::random_for_test());
+        blockstore
+            .add_block_commitment(commitment(Slot::new(40), &hash), 0)
+            .await;
+        assert!(blockstore.knows_block_commitment(Slot::new(40), &hash, 0));
+        assert!(!blockstore.knows_block_commitment(Slot::new(40), &hash, 1));
+        assert!(!blockstore.knows_block_commitment(Slot::new(10), &hash, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pruned_commitments() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let mut blockstore = BlockstoreImpl::new(tx).with_commitment_threshold(3);
+        let hash = BlockHash::from(crate::crypto::Hash::random_for_test());
+        blockstore
+            .add_block_commitment(commitment(Slot::new(5), &hash), 0)
+            .await;
+        blockstore.prune_commitments(Slot::new(20));
+        assert!(blockstore.commitments.is_empty());
+        // copies for pruned slots count as known, so they are neither checked nor kept
+        assert!(blockstore.knows_block_commitment(Slot::new(5), &hash, 1));
+        blockstore
+            .add_block_commitment(commitment(Slot::new(6), &hash), 0)
+            .await;
+        assert!(blockstore.commitments.is_empty());
+        // pruning to an earlier slot changes nothing
+        blockstore.prune_commitments(Slot::new(10));
+        assert!(blockstore.knows_block_commitment(Slot::new(15), &hash, 1));
+
+        // a block of a pruned slot does not wait for commitments
+        let slot = Slot::new(7);
+        let (block_hash, _, shreds) = create_random_shredded_block(slot, 1);
+        for shred in &shreds[0] {
+            add_shred_ignore_duplicate(&mut blockstore, shred.clone()).await?;
+        }
+        let events = drain(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|event| is_block_event(event, &block_hash))
+        );
+        assert!(blockstore.commitments.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflicting_commitments_flag_leader() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let mut blockstore = BlockstoreImpl::new(tx).with_commitment_threshold(2);
+        let slot = Slot::new(1);
+        let (block_hash, _, shreds) = create_random_shredded_block(slot, 1);
+        for shred in &shreds[0] {
+            add_shred_ignore_duplicate(&mut blockstore, shred.clone()).await?;
+        }
+        drain(&mut rx);
+
+        let other: BlockHash = crate::crypto::Hash::random_for_test().into();
+        blockstore
+            .add_block_commitment(commitment(slot, &block_hash), 0)
+            .await;
+        blockstore
+            .add_block_commitment(commitment(slot, &other), 1)
+            .await;
+        blockstore
+            .add_block_commitment(commitment(slot, &other), 2)
+            .await;
+        let events = drain(&mut rx);
+        assert_eq!(events, [BlockstoreEvent::InvalidBlock(slot)]);
         Ok(())
     }
 }
