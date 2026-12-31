@@ -27,6 +27,11 @@
 //! The tweaks, the message hash and the derivation of secrets below are choices of this
 //! implementation. They are unreviewed, and signing is not constant-time.
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "indices and counters bounded by the scheme's fixed parameters"
+)]
+
 use sha2::{Digest, Sha256};
 use wincode::{SchemaRead, SchemaWrite};
 

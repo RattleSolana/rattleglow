@@ -13,16 +13,19 @@
 //! - [`Votor`] handles the main voting logic.
 //!
 //! Some other data types for consensus are also defined here:
-//! - [`Cert`] represents a certificate of votes of a specific type.
+//! - [`Approval`] is what a node sends when it records a cert, in place of the cert.
+//! - [`CertKind`] names a cert a node records, which it never sends.
 //! - [`Vote`] represents a vote of a specific type.
 //! - [`EpochInfo`] holds information about the epoch and all validators.
 
+mod approval;
 mod block_producer;
 mod blockstore;
 mod cert;
 mod epoch_info;
+mod finality_proof;
 mod pool;
-mod validated_cert;
+mod signer_set;
 mod validated_vote;
 mod vote;
 mod votor;
@@ -41,20 +44,26 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use wincode::{SchemaRead, SchemaWrite};
 
+pub use self::approval::{Approval, ApprovalKind, ApprovalValidationError, ValidatedApproval};
 pub use self::blockstore::{
     AddShredError, BlockInfo, Blockstore, BlockstoreEvent, BlockstoreImpl, SharedBlockstore,
 };
-pub use self::cert::{Cert, CertError, NotarCert};
+pub use self::cert::CertKind;
 pub use self::epoch_info::{EpochInfo, ValidatorEpochInfo};
+pub use self::finality_proof::{
+    FinalityEntry, FinalityMessage, FinalityProof, FinalityProofError, Finalization,
+};
 #[cfg(feature = "test-utils")]
 pub use self::pool::bench_replay_votes;
-pub use self::pool::{AddVoteError, Pool, PoolEvent, PoolImpl, SharedPool};
-pub use self::validated_cert::{CertValidationError, ValidatedCert};
+pub use self::pool::{
+    AddApprovalError, AddVoteError, Pool, PoolEvent, PoolImpl, SharedPool, SlashableOffence,
+};
 pub use self::validated_vote::{ValidatedVote, VoteValidationError};
 pub use self::vote::{FinalVote, NotarFallbackVote, NotarVote, SkipFallbackVote, SkipVote, Vote};
 pub use self::votor::Votor;
 use crate::consensus::block_producer::BlockProducer;
-use crate::crypto::{aggsig, signature};
+use crate::crypto::ax::AxSigner;
+use crate::disseminator::{BlockCommitment, DisseminatorMessage};
 use crate::network::{RepairRequesterNetwork, RepairResponderNetwork, TransactionNetwork};
 use crate::repair::{Repair, RepairRequestHandler};
 use crate::shredder::{Shred, ValidatedShred};
@@ -69,7 +78,10 @@ const DELTA_BLOCK: Duration = Duration::from_millis(400);
 const DELTA_FIRST_SLICE: Duration = Duration::from_millis(10);
 const _: () = assert!(DELTA_FIRST_SLICE.as_nanos() <= DELTA_BLOCK.as_nanos());
 /// Base timeout for when leader's first slice should arrive if they sent it immediately.
-const DELTA_TIMEOUT: Duration = DELTA.checked_mul(3).unwrap();
+///
+/// Quantumglow raises Alpenglow's timeout by one `DELTA` (white paper v1.2, Definition 65),
+/// as `ParentReady` now waits for strong certs, which take an extra round of approvals.
+const DELTA_TIMEOUT: Duration = DELTA.checked_mul(4).unwrap();
 /// Timeout for standstill detection mechanism.
 const DELTA_STANDSTILL: Duration = Duration::from_millis(10_000);
 
@@ -86,10 +98,15 @@ pub const QUORUM_THRESHOLD: Fraction = Fraction::new(3, NonZeroU64::new(5).unwra
 /// Used for fast-final certificates.
 pub const STRONG_QUORUM_THRESHOLD: Fraction = Fraction::new(4, NonZeroU64::new(5).unwrap());
 
+/// A message nodes send to all others for consensus.
+///
+/// Quantumglow has no certificate messages (white paper v1.2, Section 5.4).
 #[derive(Clone, Debug, SchemaRead, SchemaWrite)]
 pub enum ConsensusMessage {
+    /// A vote.
     Vote(Vote),
-    Cert(Cert),
+    /// An approval of a cert the sender recorded.
+    Approval(Approval),
 }
 
 impl From<Vote> for ConsensusMessage {
@@ -98,9 +115,9 @@ impl From<Vote> for ConsensusMessage {
     }
 }
 
-impl From<Cert> for ConsensusMessage {
-    fn from(cert: Cert) -> Self {
-        Self::Cert(cert)
+impl From<Approval> for ConsensusMessage {
+    fn from(approval: Approval) -> Self {
+        Self::Approval(approval)
     }
 }
 
@@ -163,10 +180,8 @@ where
     /// `repair_requester_network` - [`RepairRequesterNetwork`] for sending requests and receiving responses.
     /// `repair_responder_network` - [`RepairResponderNetwork`] for answering incoming requests.
     #[must_use]
-    #[expect(clippy::too_many_arguments)]
     pub fn new<RQ, RP>(
-        secret_key: signature::SecretKey,
-        voting_secret_key: aggsig::SecretKey,
+        voting_signer: Arc<AxSigner>,
         all2all: A,
         disseminator: D,
         repair_requester_network: RQ,
@@ -184,8 +199,10 @@ where
         let (repair_tx, repair_rx) = mpsc::channel(1024);
         let all2all = Arc::new(all2all);
 
-        let blockstore: SharedBlockstore =
-            Arc::new(RwLock::new(BlockstoreImpl::new(blockstore_tx)));
+        let commitment_threshold = disseminator.commitment_threshold();
+        let blockstore: SharedBlockstore = Arc::new(RwLock::new(
+            BlockstoreImpl::new(blockstore_tx).with_commitment_threshold(commitment_threshold),
+        ));
 
         let pool: SharedPool = Arc::new(RwLock::new(PoolImpl::new(
             epoch_info.clone(),
@@ -215,7 +232,7 @@ where
 
         let mut votor = Votor::new(
             epoch_info.own_id(),
-            voting_secret_key,
+            Arc::clone(&voting_signer),
             pool_rx,
             blockstore_rx,
             all2all.clone(),
@@ -228,7 +245,7 @@ where
         let disseminator = Arc::new(disseminator);
 
         let block_producer = Arc::new(BlockProducer::new(
-            secret_key,
+            voting_signer,
             epoch_info.clone(),
             disseminator.clone(),
             txs_receiver,
@@ -294,31 +311,43 @@ where
         Ok(())
     }
 
+    /// Returns the [`ValidatorInfo`] of this node.
     pub fn get_info(&self) -> &ValidatorInfo {
         self.epoch_info
             .epoch_info()
             .validator(self.epoch_info.own_id())
     }
 
+    /// Returns a handle to this node's [`Pool`].
     pub fn get_pool(&self) -> SharedPool {
         Arc::clone(&self.pool)
     }
 
+    /// Returns a token that shuts this node down when cancelled.
     pub fn get_cancel_token(&self) -> CancellationToken {
         self.cancel_token.clone()
     }
 
     /// Handles incoming messages on all the different network interfaces.
     ///
-    /// [`All2All`]: Handles incoming votes and certificates. Adds them to the [`Pool`].
-    /// [`Disseminator`]: Handles incoming shreds. Adds them to the [`Blockstore`].
+    /// [`All2All`]: Handles incoming votes and approvals. Adds them to the [`Pool`].
+    /// [`Disseminator`]: Handles incoming shreds and block commitments, forwards them if
+    /// this node is a relay, and adds them to the [`Blockstore`].
+    ///
+    /// NOTE: Messages are handled one at a time. [`Self::handle_block_commitment`]
+    /// relies on that, as it checks whether a commitment is new before adding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if receiving fails. Failing to forward a message is only logged.
     async fn message_loop(self: &Arc<Self>) -> Result<()> {
         loop {
             tokio::select! {
-                // handle incoming votes and certificates
                 res = self.all2all.receive() => self.handle_all2all_message(res?).await,
-                // handle shreds received by block dissemination protocol
-                res = self.disseminator.receive() => self.handle_disseminator_shred(res?).await?,
+                res = self.disseminator.receive() => match res? {
+                    DisseminatorMessage::Shred(shred) => self.handle_disseminator_shred(shred).await,
+                    DisseminatorMessage::Commitment(c) => self.handle_block_commitment(c).await,
+                },
 
                 () = self.cancel_token.cancelled() => return Ok(()),
             };
@@ -337,6 +366,9 @@ where
             if slot > finalized_slot {
                 finalized_slot = slot;
                 last_progress = Instant::now();
+                // NOTE: Commitments only gate voting, which is over for finalized slots.
+                // Block data is kept, as repair serves it to nodes that fell behind.
+                self.blockstore.write().await.prune_commitments(slot);
             } else if last_progress.elapsed() > DELTA_STANDSTILL {
                 self.pool.read().await.recover_from_standstill().await;
                 last_progress = Instant::now();
@@ -351,10 +383,9 @@ where
 
         // verify signatures BEFORE taking the pool lock,
         // mirroring the `ValidatedShred` pattern on the shred path
-        let epoch_info = self.epoch_info.epoch_info();
         match msg {
             ConsensusMessage::Vote(v) => {
-                let vote = match ValidatedVote::try_new(v, epoch_info) {
+                let vote = match ValidatedVote::try_new(v, &self.epoch_info) {
                     Ok(vote) => vote,
                     Err(err) => {
                         trace!("ignoring invalid vote: {err}");
@@ -369,46 +400,56 @@ where
                     Err(err) => trace!("ignoring invalid vote: {err}"),
                 }
             }
-            ConsensusMessage::Cert(c) => {
-                let cert = match ValidatedCert::try_new(c, epoch_info) {
-                    Ok(cert) => cert,
+            ConsensusMessage::Approval(a) => {
+                let approval = match ValidatedApproval::try_new(a, &self.epoch_info) {
+                    Ok(approval) => approval,
                     Err(err) => {
-                        trace!("ignoring invalid cert: {err}");
+                        trace!("ignoring invalid approval: {err}");
                         return;
                     }
                 };
-                match self.pool.write().await.add_cert(cert).await {
+                match self.pool.write().await.add_approval(approval).await {
                     Ok(()) => {}
-                    Err(err) => trace!("ignoring invalid cert: {err}"),
+                    Err(AddApprovalError::Slashable(offence)) => {
+                        warn!("slashable offence detected: {offence}");
+                    }
+                    Err(err) => trace!("ignoring approval: {err}"),
                 }
             }
         }
     }
 
+    /// Checks a copy of a leader's block commitment, forwards it, and adds it to the blockstore.
+    ///
+    /// See [`handle_block_commitment`].
+    async fn handle_block_commitment(&self, commitment: BlockCommitment) {
+        handle_block_commitment(
+            commitment,
+            &*self.disseminator,
+            &self.blockstore,
+            &self.epoch_info,
+        )
+        .await;
+    }
+
     #[fastrace::trace(short_name = true)]
     #[hotpath::measure]
-    async fn handle_disseminator_shred(&self, shred: Shred) -> std::io::Result<()> {
-        // validate shred before forwarding or inserting
+    async fn handle_disseminator_shred(&self, shred: Shred) {
+        // NOTE: The disseminator only delivers shreds from the validator that may send them:
+        // the relay of their position, or, at that relay, the leader. Shreds are not signed,
+        // so which slice they make up is decided in the blockstore, by their predominant
+        // slice root.
         let slot = shred.payload().header.slot;
-        let slice_index = shred.payload().header.slice_index;
-        let leader_pk = self.epoch_info.epoch_info().leader(slot).pubkey;
-        // use cached commitment, if we have it, to skip signature verification
-        let cached = self
-            .blockstore
-            .read()
-            .await
-            .cached_commitment(slot, slice_index);
-        let validated = match ValidatedShred::try_new(shred, cached.as_ref(), &leader_pk) {
-            Ok(v) => v,
-            Err(_) => return Ok(()),
-        };
+        let validated = ValidatedShred::new(shred);
 
         // potentially forward shred
-        self.disseminator.forward(validated.as_shred()).await?;
+        if let Err(err) = self.disseminator.forward(validated.as_shred()).await {
+            warn!("failed to forward shred for slot {slot}: {err}");
+        }
 
         // if we are the leader, we already have the shred
         if self.epoch_info.epoch_info().leader(slot).id == self.epoch_info.own_id() {
-            return Ok(());
+            return;
         }
 
         // otherwise, ingest into blockstore
@@ -426,6 +467,176 @@ where
                 .add_block(block_id, block_info.parent)
                 .await;
         }
-        Ok(())
+    }
+}
+
+/// Checks a copy of a leader's block commitment, forwards it, and adds it to the blockstore.
+///
+/// Drops it unless it is a notarization vote signed by the slot's leader,
+/// received through one of the relay positions for commitments, and new.
+async fn handle_block_commitment<D: Disseminator>(
+    commitment: BlockCommitment,
+    disseminator: &D,
+    blockstore: &SharedBlockstore,
+    epoch_info: &ValidatorEpochInfo,
+) {
+    let BlockCommitment { vote, position } = commitment;
+    if usize::from(position) >= disseminator.commitment_positions() {
+        return;
+    }
+    let slot = vote.slot();
+    if vote.signer() != epoch_info.epoch_info().leader(slot).id {
+        return;
+    }
+    // NOTE: Replayed copies are dropped before they cost a verification or get
+    // forwarded again, so a byzantine sender cannot use relays to amplify traffic.
+    // PERF: Copies with invalid signatures are not recorded, so each costs one
+    // verification, as any invalid vote does.
+    // NOTE: Checking here and adding below under separate locks is only atomic
+    // because `message_loop` handles one message at a time. Handling them
+    // concurrently would let two copies both pass this check.
+    let known = blockstore
+        .read()
+        .await
+        .knows_block_commitment(slot, vote.block_hash(), position);
+    if known {
+        return;
+    }
+    let Ok(validated) = ValidatedVote::try_new(Vote::Notar(vote.clone()), epoch_info) else {
+        return;
+    };
+    // NOTE: The leader records its own commitments too, only so that it drops replays.
+    // Its own blocks never wait for commitments, and no one else can sign for it.
+    blockstore
+        .write()
+        .await
+        .add_block_commitment(validated, position)
+        .await;
+    let commitment = BlockCommitment { vote, position };
+    if let Err(err) = disseminator.forward_commitment(&commitment).await {
+        warn!("failed to forward block commitment for slot {slot}: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mockall::predicate::eq;
+
+    use super::*;
+    use crate::ValidatorIndex;
+    use crate::consensus::blockstore::MockBlockstore;
+    use crate::crypto::ax::AxSigner;
+    use crate::disseminator::MockDisseminator;
+    use crate::shredder::TOTAL_SHREDS;
+    use crate::test_utils::{generate_validators_with_ax_keys, random_block_id};
+
+    /// Slot the commitments in these tests are for.
+    const SLOT: Slot = Slot::new(5);
+
+    /// Returns the epoch of validator 0, and all validators' signers.
+    fn setup() -> (ValidatorEpochInfo, Vec<AxSigner>) {
+        let (signers, epoch) = generate_validators_with_ax_keys(4);
+        let epoch_info = ValidatorEpochInfo::new(ValidatorIndex::new(0), Arc::new(epoch));
+        (epoch_info, signers)
+    }
+
+    /// Returns a commitment at `position`, signed with `signer`'s keys for `claimed`.
+    fn commitment(signer: &AxSigner, claimed: ValidatorIndex, position: u16) -> BlockCommitment {
+        let hash = random_block_id(SLOT).1;
+        BlockCommitment {
+            vote: NotarVote::new(SLOT, hash, signer, claimed).expect("fresh signer signs"),
+            position,
+        }
+    }
+
+    /// Returns a disseminator that expects `forwards` commitments to be forwarded.
+    fn disseminator(forwards: usize) -> MockDisseminator {
+        let mut disseminator = MockDisseminator::new();
+        disseminator
+            .expect_commitment_positions()
+            .return_const(TOTAL_SHREDS);
+        disseminator
+            .expect_forward_commitment()
+            .times(forwards)
+            .returning(|_| Box::pin(async { Ok(()) }));
+        disseminator
+    }
+
+    /// Returns a blockstore that reports commitments as `known`, and expects `adds` of
+    /// them to be added.
+    fn blockstore(known: bool, adds: usize) -> SharedBlockstore {
+        let mut blockstore = MockBlockstore::new();
+        blockstore
+            .expect_knows_block_commitment()
+            .returning(move |_, _, _| known);
+        blockstore
+            .expect_add_block_commitment()
+            .times(adds)
+            .returning(|_, _| Box::pin(async {}));
+        Arc::new(RwLock::new(blockstore))
+    }
+
+    #[tokio::test]
+    async fn new_commitment_is_added_and_forwarded() {
+        let (epoch_info, signers) = setup();
+        let leader = epoch_info.epoch_info().leader(SLOT).id;
+        let commitment = commitment(&signers[leader.as_usize()], leader, 3);
+
+        let expected = commitment.vote.clone();
+        let mut blockstore = MockBlockstore::new();
+        blockstore
+            .expect_knows_block_commitment()
+            .with(eq(SLOT), eq(commitment.vote.block_hash().clone()), eq(3))
+            .times(1)
+            .returning(|_, _, _| false);
+        blockstore
+            .expect_add_block_commitment()
+            .withf(move |vote, position| {
+                vote.clone().into_vote() == Vote::Notar(expected.clone()) && *position == 3
+            })
+            .times(1)
+            .returning(|_, _| Box::pin(async {}));
+        let blockstore: SharedBlockstore = Arc::new(RwLock::new(blockstore));
+        handle_block_commitment(commitment, &disseminator(1), &blockstore, &epoch_info).await;
+    }
+
+    #[tokio::test]
+    async fn position_beyond_the_relays_is_dropped() {
+        let (epoch_info, signers) = setup();
+        let leader = epoch_info.epoch_info().leader(SLOT).id;
+        let position = u16::try_from(TOTAL_SHREDS).unwrap();
+        let commitment = commitment(&signers[leader.as_usize()], leader, position);
+        let blockstore = blockstore(false, 0);
+        handle_block_commitment(commitment, &disseminator(0), &blockstore, &epoch_info).await;
+    }
+
+    #[tokio::test]
+    async fn commitment_of_another_validator_is_dropped() {
+        let (epoch_info, signers) = setup();
+        let leader = epoch_info.epoch_info().leader(SLOT).id;
+        let other = ValidatorIndex::new((leader.inner() + 1) % 4);
+        let commitment = commitment(&signers[other.as_usize()], other, 0);
+        let blockstore = blockstore(false, 0);
+        handle_block_commitment(commitment, &disseminator(0), &blockstore, &epoch_info).await;
+    }
+
+    #[tokio::test]
+    async fn known_commitment_is_dropped() {
+        let (epoch_info, signers) = setup();
+        let leader = epoch_info.epoch_info().leader(SLOT).id;
+        // validly signed, so only the known check can stop it being added and forwarded
+        let commitment = commitment(&signers[leader.as_usize()], leader, 0);
+        let blockstore = blockstore(true, 0);
+        handle_block_commitment(commitment, &disseminator(0), &blockstore, &epoch_info).await;
+    }
+
+    #[tokio::test]
+    async fn commitment_with_invalid_signature_is_dropped() {
+        let (epoch_info, signers) = setup();
+        let leader = epoch_info.epoch_info().leader(SLOT).id;
+        let other = ValidatorIndex::new((leader.inner() + 1) % 4);
+        let commitment = commitment(&signers[other.as_usize()], leader, 0);
+        let blockstore = blockstore(false, 0);
+        handle_block_commitment(commitment, &disseminator(0), &blockstore, &epoch_info).await;
     }
 }

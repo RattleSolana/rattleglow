@@ -44,6 +44,11 @@
 //!
 //! [`State`]: crate::execution::state::State
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "hash commitments add and subtract modulo by design"
+)]
+
 use std::fmt;
 use std::ops::{AddAssign, SubAssign};
 

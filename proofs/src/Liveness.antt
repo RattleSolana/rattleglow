@@ -1,0 +1,929 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Quantumglow's liveness, the part without timing (white paper v1.2, §5.6): Lemmas 36 to 40 on
+-- weak certs, Lemma 68, Lemma 70 and Lemma 71. Once all correct nodes emit ParentReady for one
+-- leader window, they emit it for every later window, and so set the timeouts for all their
+-- slots.
+--
+-- The model is what an execution eventually reaches (`Live`): the votes and certs each correct
+-- node holds once every message between correct nodes has arrived. Votor's and the pool's
+-- rules for correct nodes are hypotheses, here as what a correct node does once their
+-- conditions hold. Leader windows are four slots long, as in the Rust code: window `k` is
+-- slots `4k` to `4k + 3`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Nat use mul-le-mul_right
+from quantumglow.Certs use Assumption1, Execution, votes_before
+from quantumglow.Safety use
+    Cert, Node, SafeToNotar, Statement, Vote, abstains, against, cert_vote, cert_θ, fallback_cert,
+    is_notar, is_skip, notar, notar_cert, notar_fallback, notar_or_fallback, notarizes, skip,
+    skip_cert, skip_fallback, skip_or_fallback, skips
+from quantumglow.Stake use
+    In, here, signer_of_positive, signers_le_correct_and_byzantine, stake_of, there, total
+from quantumglow.Sums use correct_and_byzantine, stake_of_cover, stake_of_mono
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `a && b` is true only if both are.
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b e = (refl, e)
+both false b e = absurd (std.Bool.false≢true e)
+
+-- A Bool is true or false.
+pub bool_cases : (c : Bool) → (c ≡ true) ⊎ (c ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+-- A vote that notarizes `b` is `notarizes b`.
+pub notarizes_of : (b : ℕ) (f : Vote) → is_notar b f ≡ true → f ≡ notarizes b
+notarizes_of b abstains e = absurd (std.Bool.false≢true e)
+notarizes_of b skips e = absurd (std.Bool.false≢true e)
+notarizes_of b (notarizes x) e = ap notarizes ((eqb-eq-true_iff x b).0 e)
+
+-- A cast vote is against `b` or notarizes it.
+against_or_notar : (b : ℕ) (f : Vote) → (f ≡ abstains → ⊥) → (against b f || is_notar b f) ≡ true
+against_or_notar b abstains n = absurd (n refl)
+against_or_notar b skips n = refl
+against_or_notar b (notarizes x) n = go (eqb x b)
+  where
+    go : (c : Bool) → (not c || c) ≡ true
+    go true = refl
+    go false = refl
+
+-- A vote notarizes at most one block.
+notar_once : (b b' : ℕ) (f : Vote) → (b ≡ b' → ⊥) → (is_notar b f && is_notar b' f) ≡ false
+notar_once b b' abstains ne = refl
+notar_once b b' skips ne = refl
+notar_once b b' (notarizes x) ne = go (eqb x b) refl
+  where
+    go : (c : Bool) → eqb x b ≡ c → (c && eqb x b') ≡ false
+    go true e = elim (bool_cases (eqb x b')) [
+      | inl e' ↦ absurd (ne (sym ((eqb-eq-true_iff x b).0 e) ∙ (eqb-eq-true_iff x b').0 e'))
+      | inr e' ↦ e'
+    ]
+    go false e = refl
+
+-- `notarizes x` is not a skip.
+pub notarizes_not_skips : (x : ℕ) → notarizes x ≡ skips → ⊥
+notarizes_not_skips x e = std.Bool.false≢true (ap is_skip e)
+
+-- Slot `s` is in leader window `k`.
+-- The weak certs whose recording a correct node approves (Table 18).
+unfoldable pub approvable : Cert → Bool
+approvable (quantumglow.Safety.notar_cert b) = true
+approvable (fallback_cert b) = true
+approvable (skip_cert s) = true
+approvable (quantumglow.Safety.final_cert s) = false
+approvable (quantumglow.Safety.fast_cert b) = false
+
+abbrev pub InWindow : ℕ → ℕ → Type 0
+InWindow k s = (4 * k ≤ s) × (s < 4 * k + 4)
+
+mod _ (vs : List Node) where
+  -- The stake of correct validators whose first-round vote in slot `s` notarizes `b`.
+  abbrev pub ν : (Node → ℕ → Vote) → ℕ → ℕ → ℕ
+  ν first s b = stake_of (λ w. is_notar b (first w s) && w.correct) vs
+
+  -- Correct validators hold the stake `θ`% of stake needs, among those who signed `st`.
+  abbrev pub CorrectVotes : ℕ → Statement → Type 0
+  CorrectVotes θ st = θ * total vs ≤ 100 * stake_of (λ w. w.signed st && w.correct) vs
+
+  -- What a node's pool must show for SafeToSkip(s) (Definition 16): skip(s) + Σ notar(b) −
+  -- max notar(b) ≥ 40%. As the pool counts one vote per validator, this is that the skips and
+  -- notarizations of blocks other than `b` hold 40% of stake, for every block `b`.
+  abbrev pub SafeToSkip : (Node → Vote) → Type 0
+  SafeToSkip g = (b : ℕ) → 2 * total vs ≤ 5 * stake_of (λ w. against b (g w)) vs
+
+  -- What an execution eventually reaches, with the rules of Votor (Algorithms 1 and 2) and of
+  -- the pool (Definitions 15, 16 and 61 to 64) for correct nodes as hypotheses.
+  pub record Live : Type 0 where
+    -- Blocks: their slots and parents. The genesis block needs no cert to be a parent.
+    pub slot : ℕ → ℕ
+    pub parent : ℕ → ℕ
+    pub genesis : ℕ
+    pub genesis_slot : slot genesis ≡ 0
+    -- Each weak cert's execution, for Lemma 66: when each node recorded it.
+    pub exec : Cert → Execution vs
+    pub exec_θ : (c : Cert) → (exec c).θ ≡ cert_θ c
+    pub exec_vote : (c : Cert) → (exec c).vote ≡ cert_vote c
+    pub either_notar : (u : Node) (b : ℕ)
+        → In u vs
+        → u.signed (notar_or_fallback b) ≡ (u.signed (notar b) || u.signed (notar_fallback b))
+    pub either_skip : (u : Node) (s : ℕ)
+        → In u vs
+        → u.signed (skip_or_fallback s) ≡ (u.signed (skip s) || u.signed (skip_fallback s))
+    -- Lemma 22: a correct node's first-round vote in each slot, a notarization or a skip,
+    -- if it cast one, and its notarization and skip signatures are that vote. A notarization
+    -- vote names a block of its slot.
+    pub first : Node → ℕ → Vote
+    pub notar_signed : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar b) ≡ is_notar b (first u (slot b))
+    pub skip_signed :
+        (u : Node) (s : ℕ) → In u vs → u.correct ≡ true → u.signed (skip s) ≡ is_skip (first u s)
+    pub first_in_slot :
+        (u : Node) (s b : ℕ) → In u vs → u.correct ≡ true → first u s ≡ notarizes b → slot b ≡ s
+    -- `view v s u`: the first-round vote of `u` in slot `s` in node `v`'s pool. Once all
+    -- messages between correct nodes arrived, a correct validator's is the one it cast.
+    pub view : Node → ℕ → Node → Vote
+    pub view_complete : (v u : Node) (s : ℕ)
+        → In v vs
+        → v.correct ≡ true
+        → In u vs
+        → u.correct ≡ true
+        → view v s u ≡ first u s
+    -- Whether a node set the timeout of a slot, and whether it added ItsOver to its state.
+    pub timeout : Node → ℕ → Bool
+    pub its_over : Node → ℕ → Bool
+    -- Approvals (Definition 62), and the strong certs a node holds (Definition 63).
+    pub approves : Node → Cert → Bool
+    pub strong : Node → Cert → Bool
+    -- Lemma 34, from Algorithm 1, line 12: a correct node that emits ParentReady for window
+    -- `k` sets the timeouts of its slots. ParentReady (Definition 64) is a strong notar-fallback
+    -- cert of a block in an earlier slot, or the genesis block, and strong skip certs of all
+    -- slots in between, as `ParentReady` below spells out.
+    pub timeouts_set : (u : Node) (k s b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → (strong u (fallback_cert b) ≡ true) ⊎ (b ≡ genesis)
+        → slot b < 4 * k
+        → ((i : ℕ) → slot b < i → i < 4 * k → strong u (skip_cert i) ≡ true)
+        → InWindow k s
+        → timeout u s ≡ true
+    -- At the start, every correct node sets the timeouts of window 0, which builds on the
+    -- genesis block (D20); the code does so when it starts its votor.
+    pub genesis_timeouts :
+        (u : Node) (s : ℕ) → In u vs → u.correct ≡ true → InWindow 0 s → timeout u s ≡ true
+    -- Lemma 36, from Algorithm 1, line 6: a correct node that set the timeout of a slot casts
+    -- a notarization or skip vote in it.
+    pub votes_on_timeout : (u : Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → timeout u s ≡ true
+        → first u s ≡ abstains
+        → ⊥
+    -- Algorithm 2, lines 19 to 21: a correct node adds ItsOver only after voting to notarize a
+    -- block whose notarization cert it recorded.
+    pub its_over_notarized : (u : Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → its_over u s ≡ true
+        → (b : ℕ) × (first u s ≡ notarizes b)
+          × ((t : ℕ) × ((exec (notar_cert b)).recorded u ≡ some t))
+    -- Definition 16 and Algorithm 1: a correct node that voted to notarize a block of the slot
+    -- casts a skip-fallback vote once SafeToSkip holds, unless ItsOver.
+    pub skip_fallback_on : (u : Node) (s x : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → first u s ≡ notarizes x
+        → SafeToSkip (view u s)
+        → its_over u s ≡ false
+        → u.signed (skip_fallback s) ≡ true
+    -- Definition 16 and Algorithm 1: a correct node that voted in the slot, but not for `b`,
+    -- casts a notar-fallback vote for `b` once SafeToNotar holds, unless ItsOver. Outside the
+    -- first slot of the window, SafeToNotar also needs the parent's notar-fallback cert,
+    -- unless the parent is the genesis block.
+    pub notar_fallback_on : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → (first u (slot b) ≡ abstains → ⊥)
+        → (first u (slot b) ≡ notarizes b → ⊥)
+        → SafeToNotar vs (view u (slot b)) b
+        → ((k : ℕ) × (slot b ≡ 4 * k))
+          ⊎ ((t : ℕ) × ((exec (fallback_cert (parent b))).recorded u ≡ some t))
+          ⊎ (parent b ≡ genesis)
+        → its_over u (slot b) ≡ false
+        → u.signed (notar_fallback b) ≡ true
+    -- Algorithm 2, line 11: outside the first slot of the window, a correct node votes to
+    -- notarize a block only after voting to notarize its parent, in the slot before, unless
+    -- the parent is the genesis block.
+    pub notar_in_window : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar b) ≡ true
+        → ((k : ℕ) → slot b ≡ 4 * k → ⊥)
+        → (slot (parent b) + 1 ≡ slot b)
+          × ((u.signed (notar (parent b)) ≡ true) ⊎ (parent b ≡ genesis))
+    -- Definition 61: once the votes of a weak cert arrived, a correct node records the cert.
+    -- Here only the votes of correct validators are counted, which arrive in the end.
+    pub records_weak : (u : Node) (c : Cert)
+        → In u vs
+        → u.correct ≡ true
+        → CorrectVotes (cert_θ c) (cert_vote c)
+        → (t : ℕ) × ((exec c).recorded u ≡ some t)
+    -- Definition 62: a correct node approves each weak notarization, notar-fallback or skip
+    -- cert it records (Table 18 has no approvals of finalization certs).
+    pub approves_recorded : (u : Node) (c : Cert) (t : ℕ)
+        → approvable c ≡ true
+        → In u vs
+        → u.correct ≡ true
+        → (exec c).recorded u ≡ some t
+        → approves u c ≡ true
+    -- Definition 63: once approvals of 60% of stake arrived, a correct node holds the strong
+    -- cert. Here only correct validators' approvals are counted.
+    pub records_strong : (u : Node) (c : Cert)
+        → In u vs
+        → u.correct ≡ true
+        → 60 * total vs ≤ 100 * stake_of (λ w. approves w c && w.correct) vs
+        → strong u c ≡ true
+
+  -- Definition 64, ParentReady for window `k`, as in `timeouts_set`.
+  abbrev pub ParentReady : Live → Node → ℕ → Type 0
+  ParentReady l u k =
+      (b : ℕ) × ((l.strong u (fallback_cert b) ≡ true) ⊎ (b ≡ l.genesis))
+      × (l.slot b < 4 * k)
+      × ((i : ℕ) → l.slot b < i → i < 4 * k → l.strong u (skip_cert i) ≡ true)
+
+-- `a && b` is true if both are.
+pub and_true : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_true true b ea eb = eb
+and_true false b ea eb = ea
+
+or_left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_left true b e = refl
+or_left false b e = absurd (std.Bool.false≢true e)
+
+or_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_right true b e = refl
+or_right false b e = e
+
+-- Restricting both sides of a disjunction to correct validators.
+or_and : (a b c : Bool) → (a || b) ≡ true → c ≡ true → ((a && c) || (b && c)) ≡ true
+or_and true b c e ec = or_left (true && c) (b && c) ec
+or_and false b c e ec = or_right (false && c) (b && c) (and_true b c e ec)
+
+mod _ (vs : List Node) where
+  -- All correct nodes recorded the weak cert `c`.
+  abbrev pub AllRecord : Live vs → Cert → Type 0
+  AllRecord l c =
+      (u : Node) → In u vs → u.correct ≡ true → (t : ℕ) × ((l.exec c).recorded u ≡ some t)
+
+  -- All correct nodes hold the strong cert `c`.
+  abbrev pub AllStrong : Live vs → Cert → Type 0
+  AllStrong l c = (u : Node) → In u vs → u.correct ≡ true → l.strong u c ≡ true
+
+  -- What all correct validators pass, more than 80% of stake passes.
+  pub correct_majority : (p : Node → Bool)
+      → Assumption1 vs
+      → ((w : Node) → In w vs → w.correct ≡ true → p w ≡ true)
+      → 80 * total vs < 100 * stake_of (λ w. p w && w.correct) vs
+  correct_majority p a h = omega (correct_and_byzantine vs,
+      stake_of_mono (λ w. w.correct) (λ w. p w && w.correct) vs
+        λ w m c. and_true (p w) w.correct (h w m c) c)
+
+  -- Lemma 68: if all correct nodes record a weak cert, all hold the strong cert.
+  pub strong_everywhere : (l : Live vs) (c : Cert)
+      → approvable c ≡ true
+      → Assumption1 vs
+      → AllRecord l c
+      → AllStrong l c
+  strong_everywhere l c ap a h u m cu = l.records_strong u c m cu (
+      omega (
+        correct_majority (λ w. l.approves w c) a
+          λ w mw cw. let r = h w mw cw in l.approves_recorded w c r.0 ap mw cw r.1))
+
+  -- If all correct validators signed a cert's votes, and the threshold is at most 80%, all
+  -- correct nodes record it.
+  pub all_signed_recorded : (l : Live vs) (c : Cert)
+      → Assumption1 vs
+      → cert_θ c ≤ 80
+      → ((w : Node) → In w vs → w.correct ≡ true → w.signed (cert_vote c) ≡ true)
+      → AllRecord l c
+  all_signed_recorded l c a θ h u m cu =
+      l.records_weak u c m cu
+        (omega (correct_majority (λ w. w.signed (cert_vote c)) a h, mul-le-mul_right (total vs) θ))
+
+  -- Lemma 66, through `votes_before`: a weak cert a correct node recorded has its votes.
+  pub cert_votes : (l : Live vs) (c : Cert) (u : Node) (t : ℕ)
+      → Assumption1 vs
+      → In u vs
+      → u.correct ≡ true
+      → (l.exec c).recorded u ≡ some t
+      → cert_θ c * total vs ≤ 100 * stake_of (λ v. v.signed (cert_vote c)) vs
+  cert_votes l c u t a m cu r =
+      let h = votes_before vs (l.exec c) a (suc t) u t omega m cu r in
+      let h1 =
+        subst (λ θ. θ * total vs ≤ 100 * stake_of (λ v. v.signed (l.exec c).vote) vs) (l.exec_θ c)
+          h in
+      subst (λ st. cert_θ c * total vs ≤ 100 * stake_of (λ v. v.signed st) vs) (l.exec_vote c) h1
+
+  -- A notarization cert a correct node recorded: correct validators holding 60% of stake,
+  -- less the byzantine stake, voted to notarize the block.
+  pub notarized_votes : (l : Live vs) (b : ℕ) (u : Node) (t : ℕ)
+      → Assumption1 vs
+      → In u vs
+      → u.correct ≡ true
+      → (l.exec (notar_cert b)).recorded u ≡ some t
+      → 60 * total vs ≤ 100 * (ν vs l.first (l.slot b) b + quantumglow.Stake.byzantine vs)
+  notarized_votes l b u t a m cu r = omega (cert_votes l (notar_cert b) u t a m cu r,
+      signers_le_correct_and_byzantine (λ v. v.signed (notar b)) vs,
+      stake_of_mono (λ v. v.signed (notar b) && v.correct)
+        (λ v. is_notar b (l.first v (l.slot b)) && v.correct) vs
+        λ w mw e. let p = both _ _ e in and_true _ _ (sym (l.notar_signed w b mw p.1) ∙ p.0) p.1)
+
+  -- Lemma 37: if no block of slot `s` has notarization votes of correct validators with more
+  -- than 40% of stake, no correct node adds ItsOver in the slot.
+  pub not_over : (l : Live vs) (s : ℕ)
+      → Assumption1 vs
+      → ((b : ℕ) → 5 * ν vs l.first s b ≤ 2 * total vs)
+      → (u : Node) → In u vs
+      → u.correct ≡ true
+      → l.its_over u s ≡ false
+  not_over l s a light u m cu = elim (bool_cases (l.its_over u s)) [
+    | inl e ↦
+        let o = l.its_over_notarized u s m cu e in
+        let r = o.2 in
+        let same = l.first_in_slot u s o.0 m cu o.1 in
+        let votes =
+          subst (λ x. 60 * total vs ≤ 100 * (ν vs l.first x o.0 + quantumglow.Stake.byzantine vs))
+            same (notarized_votes l o.0 u r.0 a m cu r.1) in
+        absurd (omega (votes, light o.0))
+    | inr e ↦ e
+  ]
+
+  -- Lemma 38: if all correct nodes set the timeout of slot `s`, and no block of the slot has
+  -- notarization votes of correct validators with more than 40% of stake, all correct nodes
+  -- record the skip cert.
+  pub skip_certified : (l : Live vs) (s : ℕ)
+      → Assumption1 vs
+      → ((u : Node) → In u vs → u.correct ≡ true → l.timeout u s ≡ true)
+      → ((b : ℕ) → 5 * ν vs l.first s b ≤ 2 * total vs)
+      → AllRecord l (skip_cert s)
+  skip_certified l s a timeouts light =
+      all_signed_recorded l (skip_cert s) a omega λ w m cw.
+        subst (λ x. x ≡ true) (sym (l.either_skip w s m)) (signs w m cw (l.first w s) refl)
+    where
+      safe : (w : Node) → In w vs → w.correct ≡ true → SafeToSkip vs (l.view w s)
+      safe w m cw b = omega (correct_and_byzantine vs, light b,
+          stake_of_cover (λ u. u.correct) (λ u. against b (l.first u s) && u.correct)
+            (λ u. is_notar b (l.first u s) && u.correct) vs
+            λ u mu cu.
+              or_and _ _ u.correct
+                (against_or_notar b (l.first u s) (l.votes_on_timeout u s mu cu (timeouts u mu cu)))
+                cu,
+          stake_of_mono (λ u. against b (l.first u s) && u.correct) (λ u. against b (l.view w s u))
+            vs
+            λ u mu e.
+              let p = both _ _ e in
+              subst (λ f. against b f ≡ true) (sym (l.view_complete w u s m cw mu p.1)) p.0)
+
+      signs : (w : Node)
+          → In w vs
+          → w.correct ≡ true
+          → (f : Vote) → l.first w s ≡ f
+          → (w.signed (skip s) || w.signed (skip_fallback s)) ≡ true
+      signs w m cw abstains e = absurd (l.votes_on_timeout w s m cw (timeouts w m cw) e)
+      signs w m cw skips e = or_left _ _ (l.skip_signed w s m cw ∙ ap is_skip e)
+      signs w m cw (notarizes x) e =
+          or_right _ _ (l.skip_fallback_on w s x m cw e (safe w m cw) (not_over l s a light w m cw))
+
+-- Equal numbers, or not.
+decide : (x y : ℕ) → (x ≡ y) ⊎ (x ≡ y → ⊥)
+decide x y = go (eqb x y) refl
+  where
+    go : (c : Bool) → eqb x y ≡ c → (x ≡ y) ⊎ (x ≡ y → ⊥)
+    go true e = inl ((eqb-eq-true_iff x y).0 e)
+    go false e = inr λ p. std.Bool.false≢true (sym e ∙ (eqb-eq-true_iff x y).1 p)
+
+-- `notarizes b` notarizes `b`.
+pub notarizes_self : (b : ℕ) → is_notar b (notarizes b) ≡ true
+notarizes_self b = (eqb-eq-true_iff b b).1 refl
+
+mod _ (vs : List Node) where
+  -- All correct validators cast a first-round vote in every slot of window `k`.
+  abbrev pub VotedIn : Live vs → ℕ → Type 0
+  VotedIn l k =
+      (u : Node) → In u vs → u.correct ≡ true → (s : ℕ) → InWindow k s → l.first u s ≡ abstains → ⊥
+
+  -- What SafeToNotar(b) needs at node `u` beyond the votes: that `b` is in the first slot of
+  -- its window, the parent's notar-fallback cert, or the genesis block as parent.
+  abbrev pub ParentCond : Live vs → Node → ℕ → Type 0
+  ParentCond l u b =
+      ((k : ℕ) × (l.slot b ≡ 4 * k))
+      ⊎ ((t : ℕ) × ((l.exec (fallback_cert (l.parent b))).recorded u ≡ some t))
+      ⊎ (l.parent b ≡ l.genesis)
+
+  -- Lemma 25: if correct validators with more than 40% of stake voted to notarize `b`, no
+  -- correct node records a notarization cert of another block of the slot.
+  pub no_other_notarized : (l : Live vs) (b b' : ℕ) (u : Node) (t : ℕ)
+      → Assumption1 vs
+      → 2 * total vs < 5 * ν vs l.first (l.slot b) b
+      → l.slot b' ≡ l.slot b
+      → (b ≡ b' → ⊥)
+      → In u vs
+      → u.correct ≡ true
+      → (l.exec (notar_cert b')).recorded u ≡ some t
+      → ⊥
+  no_other_notarized l b b' u t a heavy same ne m cu r =
+      let votes =
+        subst (λ x. 60 * total vs ≤ 100 * (ν vs l.first x b' + quantumglow.Stake.byzantine vs)) same
+          (notarized_votes vs l b' u t a m cu r) in
+      let p : Node → Bool = λ w. is_notar b (l.first w (l.slot b)) && w.correct in
+      let q : Node → Bool = λ w. is_notar b' (l.first w (l.slot b)) && w.correct in
+      absurd (
+        omega (votes, heavy, correct_and_byzantine vs,
+          quantumglow.Safety.apart_le_or p q vs λ w mw. apart w (l.first w (l.slot b)),
+          stake_of_mono (λ w. p w || q w) (λ w. w.correct) vs
+            λ w mw e. elim (bool_cases (p w)) [
+              | inl ep ↦ (both _ _ ep).1
+              | inr ep ↦ (both _ _ (subst (λ x. (x || q w) ≡ true) ep e)).1
+            ]))
+    where
+      apart : (w : Node) (f : Vote)
+          → ((is_notar b f && w.correct) && (is_notar b' f && w.correct)) ≡ false
+      apart w f = elim (bool_cases (is_notar b f)) [
+        | inl e ↦
+            let e' : is_notar b' f ≡ false = elim (bool_cases (is_notar b' f)) [
+              | inl x ↦ absurd (std.Bool.true≢false (sym (and_true _ _ e x) ∙ notar_once b b' f ne))
+              | inr x ↦ x
+            ] in
+            subst (λ y. ((is_notar b f && w.correct) && (y && w.correct)) ≡ false) (sym e')
+              (go (is_notar b f && w.correct))
+        | inr e ↦
+            subst (λ y. ((y && w.correct) && (is_notar b' f && w.correct)) ≡ false) (sym e) refl
+      ]
+        where
+          go : (c : Bool) → (c && false) ≡ false
+          go true = refl
+          go false = refl
+
+  -- The step of Lemma 39 for one block: if all correct nodes voted in the slot, correct
+  -- validators with more than 40% of stake voted to notarize `b`, and SafeToNotar's condition on
+  -- the parent holds at every correct node, all correct nodes record `b`'s notar-fallback cert.
+  pub certify : (l : Live vs) (b : ℕ)
+      → Assumption1 vs
+      → ((u : Node) → In u vs → u.correct ≡ true → l.first u (l.slot b) ≡ abstains → ⊥)
+      → 2 * total vs < 5 * ν vs l.first (l.slot b) b
+      → ((u : Node) → In u vs → u.correct ≡ true → ParentCond l u b)
+      → AllRecord vs l (fallback_cert b)
+  certify l b a voted heavy cond = all_signed_recorded vs l (fallback_cert b) a omega λ w m cw.
+      subst (λ x. x ≡ true) (sym (l.either_notar w b m))
+        (elim (bool_cases (is_notar b (l.first w (l.slot b)))) [
+          | inl e ↦ or_left _ _ (l.notar_signed w b m cw ∙ e)
+          | inr e ↦
+              let not_b : l.first w (l.slot b) ≡ notarizes b → ⊥ =
+                λ q. std.Bool.true≢false (sym (notarizes_self b) ∙ ap (is_notar b) (sym q) ∙ e) in
+              or_right _ _ (
+                l.notar_fallback_on w b m cw (voted w m cw) not_b
+                  (inl (
+                    omega (heavy,
+                      stake_of_mono (λ u. is_notar b (l.first u (l.slot b)) && u.correct)
+                        (λ u. is_notar b (l.view w (l.slot b) u)) vs
+                        λ u mu eu.
+                          let p = both _ _ eu in
+                          subst (λ f. is_notar b f ≡ true)
+                            (sym (l.view_complete w u (l.slot b) m cw mu p.1)) p.0)))
+                  (cond w m cw) (over w m cw not_b))
+        ])
+    where
+      over : (w : Node)
+          → In w vs
+          → w.correct ≡ true
+          → (l.first w (l.slot b) ≡ notarizes b → ⊥)
+          → l.its_over w (l.slot b) ≡ false
+      over w m cw not_b = elim (bool_cases (l.its_over w (l.slot b))) [
+        | inl e ↦
+            let o = l.its_over_notarized w (l.slot b) m cw e in
+            let r = o.2 in
+            absurd (
+              no_other_notarized l b o.0 w r.0 a heavy (l.first_in_slot w (l.slot b) o.0 m cw o.1)
+                (λ q. not_b (o.1 ∙ ap notarizes (sym q))) m cw r.1)
+        | inr e ↦ e
+      ]
+
+  -- Lemma 39: if all correct validators voted in every slot of window `k`, and correct
+  -- validators with more than 40% of stake voted to notarize a block of the window, all correct
+  -- nodes record its notar-fallback cert. By induction on the block's place in the window.
+  pub fallback_certified : (l : Live vs) (k : ℕ)
+      → Assumption1 vs
+      → VotedIn l k
+      → (j b : ℕ) → l.slot b ≡ 4 * k + j
+      → j < 4
+      → 2 * total vs < 5 * ν vs l.first (l.slot b) b
+      → AllRecord vs l (fallback_cert b)
+  fallback_certified l k a voted zero b e lt heavy =
+      certify l b a (λ u m c. voted u m c (l.slot b) (omega e, omega e)) heavy
+        λ u m c. inl (k, omega e)
+  fallback_certified l k a voted (suc j) b e lt heavy =
+      let voted_b : (u : Node) → In u vs → u.correct ≡ true → l.first u (l.slot b) ≡ abstains → ⊥ =
+        λ u m c. voted u m c (l.slot b) (omega e, omega (e, lt)) in
+      elim (decide (l.parent b) l.genesis) [
+        | inl g ↦ certify l b a voted_b heavy λ u m c. inr (inr g)
+        | inr ng ↦
+            let not_first : (k' : ℕ) → l.slot b ≡ 4 * k' → ⊥ = λ k' x. absurd (omega (e, x, lt)) in
+            let up : (w : Node)
+                → In w vs
+                → w.correct ≡ true
+                → w.signed (notar b) ≡ true
+                → (l.slot (l.parent b) + 1 ≡ l.slot b)
+                  × ((w.signed (notar (l.parent b)) ≡ true) ⊎ (l.parent b ≡ l.genesis)) =
+              λ w mw cw sw. l.notar_in_window w b mw cw sw not_first in
+            let u0 =
+              signer_of_positive (λ w. is_notar b (l.first w (l.slot b)) && w.correct) vs
+                (omega heavy) in
+            let c0 = both _ _ u0.2 in
+            let step = up u0.0 u0.1 c0.1 (l.notar_signed u0.0 b u0.1 c0.1 ∙ c0.0) in
+            let more =
+              stake_of_mono (λ w. is_notar b (l.first w (l.slot b)) && w.correct)
+                (λ w. is_notar (l.parent b) (l.first w (l.slot (l.parent b))) && w.correct) vs
+                λ w mw ew.
+                  let p = both _ _ ew in
+                  let st = up w mw p.1 (l.notar_signed w b mw p.1 ∙ p.0) in
+                  elim st.1 [
+                    | inl sp ↦ and_true _ _ (sym (l.notar_signed w (l.parent b) mw p.1) ∙ sp) p.1
+                    | inr g ↦ absurd (ng g)
+                  ] in
+            let ih =
+              fallback_certified l k a voted j (l.parent b) (omega (step.0, e)) omega
+                (omega (heavy, more)) in
+            certify l b a voted_b heavy λ u m c. inr (inl (ih u m c))
+      ]
+
+-- What holds of every element of `w ∷ ws`.
+in_cons : (P : Node → Type 0) (w : Node) (ws : List Node)
+    → P w
+    → ((w' : Node) → In w' ws → P w')
+    → (w' : Node) → In w' (w ∷ ws)
+    → P w'
+in_cons P w ws ph pt _ here = ph
+in_cons P w ws ph pt w' (there m) = pt w' m
+
+-- A vote is an abstention, a skip or a notarization.
+pub vote_cases : (f : Vote) → (f ≡ abstains) ⊎ (f ≡ skips) ⊎ ((x : ℕ) × (f ≡ notarizes x))
+vote_cases abstains = inl refl
+vote_cases skips = inr (inl refl)
+vote_cases (notarizes x) = inr (inr (x, refl))
+
+-- `a < b`, or not.
+pub lt_cases : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+lt_cases a b = elim (bool_cases (native.Bool.ltb a b)) [
+  | inl e ↦ inl ((native.Bool.ltb-eq-true_iff a b).0 e)
+  | inr e ↦
+      inr
+        (omega λ (h : a < b). std.Bool.true≢false (sym ((native.Bool.ltb-eq-true_iff a b).1 h) ∙ e))
+]
+
+-- Each slot is in a window.
+pub window_of : (s : ℕ) → (k : ℕ) × InWindow k s
+window_of zero = (0, (omega, omega))
+window_of (suc s) =
+    let w = window_of s in
+    elim (lt_cases (suc s) (4 * w.0 + 4)) [
+      | inl lt ↦ (w.0, (omega w.1.0, lt))
+      | inr ge ↦ (suc w.0, (omega (w.1.1, ge), omega (w.1.1, ge)))
+    ]
+
+-- Two notarizations are the same only for the same block.
+pub notarized_same : (x y : ℕ) → notarizes x ≡ notarizes y → x ≡ y
+notarized_same x y q = (eqb-eq-true_iff x y).0 (ap (is_notar y) q ∙ notarizes_self y)
+
+mod _ (vs : List Node) where
+  -- Either some block has notarization votes of correct validators with more than 40% of stake
+  -- in slot `s`, or none has. Only blocks that some validator voted for can, so it is enough to
+  -- look at their first-round votes.
+  pub heavy_or_light : (l : Live vs) (s : ℕ)
+      → ((b : ℕ) × (2 * total vs < 5 * ν vs l.first s b))
+        ⊎ ((b : ℕ) → 5 * ν vs l.first s b ≤ 2 * total vs)
+  heavy_or_light l s = elim (search vs) [
+    | inl h ↦ inl h
+    | inr nothing ↦ inr λ b. elim (lt_cases (2 * total vs) (5 * ν vs l.first s b)) [
+      | inl lt ↦
+          let w = signer_of_positive (λ u. is_notar b (l.first u s) && u.correct) vs (omega lt) in
+          absurd (omega (lt, nothing w.0 w.1 b (notarizes_of b (l.first w.0 s) (both _ _ w.2).0)))
+      | inr ge ↦ ge
+    ]
+  ]
+    where
+      Light : Node → Type 0
+      Light w = (b : ℕ) → l.first w s ≡ notarizes b → 5 * ν vs l.first s b ≤ 2 * total vs
+
+      search : (ws : List Node)
+          → ((b : ℕ) × (2 * total vs < 5 * ν vs l.first s b)) ⊎ ((w : Node) → In w ws → Light w)
+      search [] = inr λ w m. elim m [ ]
+      search (w ∷ ws) = elim (search ws) [
+        | inl h ↦ inl h
+        | inr rest ↦ elim (vote_cases (l.first w s)) [
+          | inl e ↦ inr (
+              in_cons Light w ws
+                (λ b q.
+                  absurd (std.Bool.false≢true (ap (is_notar b) (sym e ∙ q) ∙ notarizes_self b)))
+                rest)
+          | inr c ↦ elim c [
+            | inl e ↦
+                inr (in_cons Light w ws (λ b q. absurd (notarizes_not_skips b (sym q ∙ e))) rest)
+            | inr n ↦ elim (lt_cases (2 * total vs) (5 * ν vs l.first s n.0)) [
+              | inl lt ↦ inl (n.0, lt)
+              | inr ge ↦ inr (
+                  in_cons Light w ws
+                    (λ b q.
+                      subst (λ x. 5 * ν vs l.first s x ≤ 2 * total vs)
+                        (notarized_same n.0 b (sym n.1 ∙ q)) ge)
+                    rest)
+            ]
+          ]
+        ]
+      ]
+
+  -- All correct nodes set the timeouts of every slot of window `k`.
+  abbrev pub TimeoutsIn : Live vs → ℕ → Type 0
+  TimeoutsIn l k =
+      (u : Node) → In u vs → u.correct ≡ true → (s : ℕ) → InWindow k s → l.timeout u s ≡ true
+
+  -- Lemma 40: if all correct nodes set the timeouts of window `k`, then for each of its slots,
+  -- all correct nodes record the skip cert, or the notar-fallback cert of a block of the slot.
+  pub slot_certified : (l : Live vs) (k s : ℕ)
+      → Assumption1 vs
+      → TimeoutsIn l k
+      → InWindow k s
+      → AllRecord vs l (skip_cert s) ⊎ ((b : ℕ) × (l.slot b ≡ s) × AllRecord vs l (fallback_cert b))
+  slot_certified l k s a timeouts ins =
+      let voted : VotedIn vs l k =
+        λ u m c s' i. l.votes_on_timeout u s' m c (timeouts u m c s' i) in
+      elim (heavy_or_light l s) [
+        | inl h ↦
+            let w =
+              signer_of_positive (λ u. is_notar h.0 (l.first u s) && u.correct) vs (omega h.1) in
+            let cw = both _ _ w.2 in
+            let same = l.first_in_slot w.0 s h.0 w.1 cw.1 (notarizes_of h.0 (l.first w.0 s) cw.0) in
+            inr (h.0, same,
+              fallback_certified vs l k a voted (s - 4 * k) h.0 (omega (same, ins.0)) (omega ins.1)
+                (subst (λ x. 2 * total vs < 5 * ν vs l.first x h.0) (sym same) h.1))
+        | inr light ↦ inl (skip_certified vs l s a (λ u m c. timeouts u m c s ins) light)
+      ]
+
+  -- Lemma 70: if all correct nodes emitted ParentReady for window `k` and set its timeouts,
+  -- all emit ParentReady for window `k + 1`. The parent is the block with a notar-fallback cert
+  -- in the window's last slot without a skip cert, or, if all its slots have skip certs, the
+  -- parent of window `k`.
+  pub next_parent_ready : (l : Live vs) (k : ℕ)
+      → Assumption1 vs
+      → TimeoutsIn l k
+      → ((u : Node) → In u vs → u.correct ≡ true → ParentReady vs l u k)
+      → (u : Node) → In u vs
+      → u.correct ≡ true
+      → ParentReady vs l u (suc k)
+  unfolding approvable
+  next_parent_ready l k a timeouts prev = go 4 omega λ i lo hi. absurd (omega (lo, hi))
+    where
+      -- The slots of the window from `4k + m` on have skip certs.
+      go : (m : ℕ)
+          → m ≤ 4
+          → ((i : ℕ) → 4 * k + m ≤ i → i < 4 * k + 4 → AllStrong vs l (skip_cert i))
+          → (u : Node) → In u vs
+          → u.correct ≡ true
+          → ParentReady vs l u (suc k)
+      go zero le sk u mu cu =
+          let p = prev u mu cu in
+          (p.0, p.1, omega p.2,
+            λ i lo hi. elim (lt_cases i (4 * k)) [
+              | inl lt ↦ p.3 i lo lt
+              | inr ge ↦ sk i (omega ge) (omega hi) u mu cu
+            ])
+      go (suc m) le sk u mu cu =
+          elim (slot_certified l k (4 * k + m) a timeouts (omega, omega le)) [
+            | inl skipped ↦
+                go m omega
+                  (λ i lo hi. elim (decide i (4 * k + m)) [
+                    | inl q ↦
+                        subst (λ x. AllStrong vs l (skip_cert x)) (sym q)
+                          (strong_everywhere vs l (skip_cert (4 * k + m)) refl a skipped)
+                    | inr nq ↦ sk i (omega (lo, nq)) hi
+                  ])
+                  u mu cu
+            | inr fb ↦ (fb.0, inl (strong_everywhere vs l (fallback_cert fb.0) refl a fb.2 u mu cu),
+                omega (fb.1, le), λ i lo hi. sk i (omega (fb.1, lo)) (omega hi) u mu cu)
+          ]
+
+  -- Lemma 71, by induction from Lemmas 34 and 70: once all correct nodes emit ParentReady for
+  -- window `k₀`, they emit it for every later window.
+  pub all_parent_ready : (l : Live vs) (k₀ : ℕ)
+      → Assumption1 vs
+      → ((u : Node) → In u vs → u.correct ≡ true → ParentReady vs l u k₀)
+      → (n : ℕ) (u : Node) → In u vs
+      → u.correct ≡ true
+      → ParentReady vs l u (k₀ + n)
+  all_parent_ready l k₀ a start zero u m c =
+      let e : k₀ ≡ k₀ + 0 = omega in subst (λ k. ParentReady vs l u k) e (start u m c)
+  all_parent_ready l k₀ a start (suc n) u m c =
+      let ih = all_parent_ready l k₀ a start n in
+      let timeouts : TimeoutsIn l (k₀ + n) =
+        λ w mw cw s i. let p = ih w mw cw in l.timeouts_set w (k₀ + n) s p.0 mw cw p.1 p.2 p.3 i in
+      let e : suc (k₀ + n) ≡ k₀ + suc n = omega in
+      subst (λ k. ParentReady vs l u k) e (next_parent_ready l (k₀ + n) a timeouts ih u m c)
+
+  -- And so all correct nodes set the timeout of every slot from window `k₀` on (Lemma 71).
+  pub all_timeouts : (l : Live vs) (k₀ : ℕ)
+      → Assumption1 vs
+      → ((u : Node) → In u vs → u.correct ≡ true → ParentReady vs l u k₀)
+      → (s : ℕ) → 4 * k₀ ≤ s
+      → (u : Node) → In u vs
+      → u.correct ≡ true
+      → l.timeout u s ≡ true
+  all_timeouts l k₀ a start s ge u m c =
+      let w = window_of s in
+      let e : k₀ + (w.0 - k₀) ≡ w.0 = omega (ge, w.1.1) in
+      let p =
+        subst (λ k. ParentReady vs l u k) e (all_parent_ready l k₀ a start (w.0 - k₀) u m c) in
+      l.timeouts_set u w.0 s p.0 m c p.1 p.2 p.3 w.1
+
+  -- The start of Lemma 71: from the timeouts of window 0, all correct nodes emit ParentReady
+  -- for window 1, on a block of window 0 or on the genesis block.
+  pub first_parent_ready : (l : Live vs)
+      → Assumption1 vs
+      → (u : Node) → In u vs
+      → u.correct ≡ true
+      → ParentReady vs l u 1
+  unfolding approvable
+  first_parent_ready l a = go 4 omega omega λ i lo hi. absurd (omega (lo, hi))
+    where
+      -- The slots of window 0 from `m` on have skip certs.
+      go : (m : ℕ)
+          → 1 ≤ m
+          → m ≤ 4
+          → ((i : ℕ) → m ≤ i → i < 4 → AllStrong vs l (skip_cert i))
+          → (u : Node) → In u vs
+          → u.correct ≡ true
+          → ParentReady vs l u 1
+      go zero ge le sk u mu cu = absurd (omega ge)
+      go (suc zero) ge le sk u mu cu = (l.genesis, inr refl, omega l.genesis_slot,
+          λ i lo hi. sk i (omega (l.genesis_slot, lo)) hi u mu cu)
+      go (suc (suc m)) ge le sk u mu cu =
+          let timeouts : TimeoutsIn l 0 = λ w mw cw s i. l.genesis_timeouts w s mw cw i in
+          elim (slot_certified l 0 (suc m) a timeouts (omega, omega le)) [
+            | inl skipped ↦
+                go (suc m) omega omega
+                  (λ i lo hi. elim (decide i (suc m)) [
+                    | inl q ↦
+                        subst (λ x. AllStrong vs l (skip_cert x)) (sym q)
+                          (strong_everywhere vs l (skip_cert (suc m)) refl a skipped)
+                    | inr nq ↦ sk i (omega (lo, nq)) hi
+                  ])
+                  u mu cu
+            | inr fb ↦ (fb.0, inl (strong_everywhere vs l (fallback_cert fb.0) refl a fb.2 u mu cu),
+                omega (fb.1, le), λ i lo hi. sk i (omega (fb.1, lo)) hi u mu cu)
+          ]
+
+  -- Lemma 71: all correct nodes set the timeout of every slot.
+  pub every_timeout : (l : Live vs)
+      → Assumption1 vs
+      → (s : ℕ) (u : Node) → In u vs
+      → u.correct ≡ true
+      → l.timeout u s ≡ true
+  every_timeout l a s u m c = elim (lt_cases s 4) [
+    | inl lt ↦ l.genesis_timeouts u s m c (omega, omega lt)
+    | inr ge ↦ all_timeouts l 1 a (first_parent_ready l a) s (omega ge) u m c
+  ]
+
+-- An example: one correct validator, holding all stake, that skips every slot. It meets every
+-- hypothesis of `Live`, so the theorems above are not true merely because their hypotheses
+-- can't hold together.
+unfoldable skipper_signs : Statement → Bool
+skipper_signs (notar b) = false
+skipper_signs (notar_fallback b) = false
+skipper_signs (notar_or_fallback b) = false
+skipper_signs (skip s) = true
+skipper_signs (skip_fallback s) = false
+skipper_signs (skip_or_fallback s) = true
+skipper_signs (quantumglow.Safety.final s) = false
+
+pub skipper : Node
+skipper = record { stake = 1; correct = true; signed = skipper_signs }
+
+only_skipper : (u : Node) → In u [ skipper ] → u ≡ skipper
+only_skipper u here = refl
+only_skipper u (there i) = elim i [ ]
+
+-- Only skip certs are recorded, at time 0.
+unfoldable skip_only : Cert → Bool
+skip_only (notar_cert b) = false
+skip_only (fallback_cert b) = false
+skip_only (skip_cert s) = true
+skip_only (quantumglow.Safety.final_cert s) = false
+skip_only (quantumglow.Safety.fast_cert b) = false
+
+unfoldable skipper_recorded : Cert → Option ℕ
+skipper_recorded c = std.Bool.cond (skip_only c) (some 0) none
+
+-- The skipper signs a cert's votes exactly for skip certs.
+signs_skip_only : (c : Cert) → skipper_signs (cert_vote c) ≡ skip_only c
+unfolding skip_only skipper_signs
+signs_skip_only (notar_cert b) = refl
+signs_skip_only (fallback_cert b) = refl
+signs_skip_only (skip_cert s) = refl
+signs_skip_only (quantumglow.Safety.final_cert s) = refl
+signs_skip_only (quantumglow.Safety.fast_cert b) = refl
+
+-- Every cert's threshold is at least 60%.
+θ_at_least : (c : Cert) → 60 ≤ cert_θ c
+θ_at_least (notar_cert b) = omega
+θ_at_least (fallback_cert b) = omega
+θ_at_least (skip_cert s) = omega
+θ_at_least (quantumglow.Safety.final_cert s) = omega
+θ_at_least (quantumglow.Safety.fast_cert b) = omega
+
+-- What is recorded is a skip cert.
+recorded_skip : (c : Cert) (t : ℕ) → skipper_recorded c ≡ some t → skip_only c ≡ true
+unfolding skip_only skipper_recorded
+recorded_skip c t e = elim (bool_cases (skip_only c)) [
+  | inl x ↦ x
+  | inr x ↦ absurd (std.Option.none-ne-some t (sym (ap (λ y. std.Bool.cond y (some 0) none) x) ∙ e))
+]
+
+skipper_exec : Cert → Execution [ skipper ]
+unfolding stake_of total skipper
+skipper_exec c = record {
+  θ = cert_θ c;
+  vote = cert_vote c;
+  approval = cert_vote c;
+  recorded = λ v. skipper_recorded c;
+  approved_before = λ v t u. false;
+  records_on = λ v t m cv r.
+      let signs = signs_skip_only c ∙ recorded_skip c t r in
+      inl (
+        subst (λ y. cert_θ c * 1 ≤ 100 * (std.Bool.cond y 1 0 + 0)) (sym signs)
+          (omega (cert_θ_le c)));
+  approves_after = λ v t u m cu e. absurd (std.Bool.false≢true e);
+}
+  where
+    cert_θ_le : (c : Cert) → cert_θ c ≤ 100
+    cert_θ_le (notar_cert b) = omega
+    cert_θ_le (fallback_cert b) = omega
+    cert_θ_le (skip_cert s) = omega
+    cert_θ_le (quantumglow.Safety.final_cert s) = omega
+    cert_θ_le (quantumglow.Safety.fast_cert b) = omega
+
+-- No view of all skips is SafeToNotar.
+skips_not_safe : (b : ℕ) → SafeToNotar [ skipper ] (λ u. skips) b → ⊥
+unfolding stake_of total skipper
+skips_not_safe b h = elim h [ inl x ↦ omega x | inr x ↦ omega x.1 ]
+
+-- The skipper's votes meet no threshold of a cert other than a skip cert.
+no_votes : (c : Cert) → skip_only c ≡ false → CorrectVotes [ skipper ] (cert_θ c) (cert_vote c) → ⊥
+unfolding stake_of total skipper
+no_votes c x v =
+    let none_signed = signs_skip_only c ∙ x in
+    omega (θ_at_least c,
+      subst (λ y. cert_θ c * 1 ≤ 100 * (std.Bool.cond (y && true) 1 0 + 0)) none_signed v)
+
+pub skipper_live : Live [ skipper ]
+unfolding skipper_recorded skipper_exec skipper_signs skipper
+skipper_live = record {
+  slot = λ b. b;
+  parent = λ b. b - 1;
+  genesis = 0;
+  genesis_slot = refl;
+  exec = skipper_exec;
+  exec_θ = λ c. refl;
+  exec_vote = λ c. refl;
+  either_notar = λ u b m.
+      subst
+        (λ w. w.signed (notar_or_fallback b) ≡ (w.signed (notar b) || w.signed (notar_fallback b)))
+        (sym (only_skipper u m)) refl;
+  either_skip = λ u s m.
+      subst (λ w. w.signed (skip_or_fallback s) ≡ (w.signed (skip s) || w.signed (skip_fallback s)))
+        (sym (only_skipper u m)) refl;
+  first = λ u s. skips;
+  notar_signed =
+      λ u b m c. subst (λ w. w.signed (notar b) ≡ is_notar b skips) (sym (only_skipper u m)) refl;
+  skip_signed =
+      λ u s m c. subst (λ w. w.signed (skip s) ≡ is_skip skips) (sym (only_skipper u m)) refl;
+  first_in_slot = λ u s b m c e. absurd (notarizes_not_skips b (sym e));
+  view = λ v s u. skips;
+  view_complete = λ v u s mv cv mu cu. refl;
+  timeout = λ u s. true;
+  its_over = λ u s. false;
+  approves = λ u c. true;
+  strong = λ u c. true;
+  timeouts_set = λ u k s b m c x y z i. refl;
+  genesis_timeouts = λ u s m c i. refl;
+  votes_on_timeout = λ u s m c t e. std.Bool.true≢false (ap is_skip e);
+  its_over_notarized = λ u s m c e. absurd (std.Bool.false≢true e);
+  skip_fallback_on = λ u s x m c e. absurd (notarizes_not_skips x (sym e));
+  notar_fallback_on = λ u b m c va vb safe pc io. absurd (skips_not_safe b safe);
+  notar_in_window = λ u b m c e nf.
+      absurd (std.Bool.false≢true (subst (λ w. w.signed (notar b) ≡ true) (only_skipper u m) e));
+  records_weak = λ u c m cu v. elim (bool_cases (skip_only c)) [
+    | inl x ↦ (0, ap (λ y. std.Bool.cond y (some 0) none) x)
+    | inr x ↦ absurd (no_votes c x v)
+  ];
+  approves_recorded = λ u c t ap m cu r. refl;
+  records_strong = λ u c m cu h. refl;
+}
+
+-- In the example, correct validators hold all stake.
+pub skipper_assumption : Assumption1 [ skipper ]
+unfolding quantumglow.Stake.byzantine total skipper
+skipper_assumption = omega
+
+-- It emits ParentReady for window 1, with the genesis block as parent, so `all_timeouts`
+-- applies: the skipper sets the timeout of slot 100.
+pub skipper_timeouts : skipper_live.timeout skipper 100 ≡ true
+unfolding skipper_live
+skipper_timeouts =
+    all_timeouts [ skipper ] skipper_live 1 skipper_assumption
+      (λ u m c. (0, inr refl, omega, λ i lo hi. refl)) 100 omega skipper here refl

@@ -1,2 +1,4 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# Operators on these types are checked inside the types themselves.
+arithmetic-side-effects-allowed = ["types::stake::Stake"]

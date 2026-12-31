@@ -1,0 +1,985 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Theorem 3 of the white paper (v1.2, §5.5), Quantumglow's safety: if correct nodes finalize
+-- blocks `b` and `b'` with `slot b ≤ slot b'`, then `b` is an ancestor of `b'`. The proof is
+-- that of Alpenglow's Theorem 1 (Lemmas 22 to 33), on weak certs, with Lemma 66 for Lemma 21.
+--
+-- The model is one execution across slots: the blocks, the votes validators signed, the certs
+-- each correct node recorded, and the rules of Votor and the pool as hypotheses (`Run`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from quantumglow.Certs use Execution, votes_before
+from quantumglow.Stake use
+    In, Validator, signer_of_positive, signers_le_correct_and_byzantine, stake_of, total
+from quantumglow.Sums use stake_of_cover, stake_of_mono
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What validators sign. Blocks and slots are numbers. `notar_or_fallback b` and
+-- `skip_or_fallback s` stand for either of two votes, as notar-fallback and skip certs count
+-- both (Definition 11).
+pub data Statement : Type 0 where
+  notar : ℕ → Statement
+  notar_fallback : ℕ → Statement
+  notar_or_fallback : ℕ → Statement
+  skip : ℕ → Statement
+  skip_fallback : ℕ → Statement
+  skip_or_fallback : ℕ → Statement
+  final : ℕ → Statement
+
+abbrev pub Node : Type 0
+Node = Validator Statement
+
+-- The certs a correct node may record, all weak certs (Definition 61).
+pub data Cert : Type 0 where
+  notar_cert : ℕ → Cert
+  fallback_cert : ℕ → Cert
+  skip_cert : ℕ → Cert
+  final_cert : ℕ → Cert
+  fast_cert : ℕ → Cert
+
+-- The votes of each cert (Definition 11).
+abbrev pub cert_vote : Cert → Statement
+cert_vote (notar_cert b) = notar b
+cert_vote (fallback_cert b) = notar_or_fallback b
+cert_vote (skip_cert s) = skip_or_fallback s
+cert_vote (final_cert s) = final s
+cert_vote (fast_cert b) = notar b
+
+-- The threshold of each cert, in percent of stake (Table 6).
+abbrev pub cert_θ : Cert → ℕ
+cert_θ (notar_cert b) = 60
+cert_θ (fallback_cert b) = 60
+cert_θ (skip_cert s) = 60
+cert_θ (final_cert s) = 60
+cert_θ (fast_cert b) = 80
+
+-- A first-round vote of a slot, as cast, or as a node counts it in its pool.
+pub data Vote : Type 0 where
+  abstains : Vote
+  skips : Vote
+  notarizes : ℕ → Vote
+
+abbrev pub is_skip : Vote → Bool
+is_skip abstains = false
+is_skip skips = true
+is_skip (notarizes x) = false
+
+abbrev pub is_notar : ℕ → Vote → Bool
+is_notar b abstains = false
+is_notar b skips = false
+is_notar b (notarizes x) = eqb x b
+
+-- A skip, or a notarization of a block other than `b`: what SafeToSkip counts against `b`.
+abbrev pub against : ℕ → Vote → Bool
+against b abstains = false
+against b skips = true
+against b (notarizes x) = not (eqb x b)
+
+-- `a` is an ancestor of `b` (Definition 5): reached from `b` by parent links, or `b` itself.
+pub data Ancestor (parent : ℕ → ℕ) (a : ℕ) : ℕ → Type 0 where
+  itself : Ancestor parent a a
+  up : {b : ℕ} → Ancestor parent a (parent b) → Ancestor parent a b
+
+-- Ancestry is transitive.
+pub ancestor_trans : (p : ℕ → ℕ) (a b c : ℕ) → Ancestor p a b → Ancestor p b c → Ancestor p a c
+ancestor_trans p a b c x itself = x
+ancestor_trans p a b c x (up h) = up (ancestor_trans p a b (p c) x h)
+
+-- `a && b` is true only if both are.
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b e = (refl, e)
+both false b e = absurd (std.Bool.false≢true e)
+
+-- `a || b` is true if either is.
+or_left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_left true b e = refl
+or_left false b e = absurd (std.Bool.false≢true e)
+
+or_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_right true b e = refl
+or_right false b e = e
+
+-- Equal numbers, or not.
+decide : (x y : ℕ) → (x ≡ y) ⊎ (x ≡ y → ⊥)
+decide x y = go (eqb x y) refl
+  where
+    go : (c : Bool) → eqb x y ≡ c → (x ≡ y) ⊎ (x ≡ y → ⊥)
+    go true e = inl ((eqb-eq-true_iff x y).0 e)
+    go false e = inr λ p. std.Bool.false≢true (sym e ∙ (eqb-eq-true_iff x y).1 p)
+
+-- One validator's part of `disjoint_le`.
+disjoint_one :
+    (a b : Bool) (s : ℕ) → (a && b) ≡ false → std.Bool.cond a s 0 + std.Bool.cond b s 0 ≤ s
+disjoint_one true true s h = absurd (std.Bool.true≢false h)
+disjoint_one true false s h = omega
+disjoint_one false true s h = omega
+disjoint_one false false s h = omega
+
+-- If no validator passes both tests, their stakes add up to at most all stake.
+pub disjoint_le : (p q : Node → Bool) (vs : List Node)
+    → ((v : Node) → In v vs → (p v && q v) ≡ false)
+    → stake_of p vs + stake_of q vs ≤ total vs
+unfolding stake_of total
+disjoint_le p q [] h = omega
+disjoint_le p q (v ∷ vs) h =
+    omega
+      (disjoint_one (p v) (q v) v.stake (h v In.here), disjoint_le p q vs λ w m. h w (In.there m))
+
+-- One validator passes a test if it is true for it.
+-- A slot is the first of its leader window if the slot before it is in an earlier window.
+unfoldable pub first_slot : (ℕ → ℕ) → ℕ → Bool
+first_slot win s = eqb s 0 || ltb (win (s - 1)) (win s)
+
+-- A Bool that is not true is false.
+not_true : (c : Bool) → (c ≡ true → ⊥) → c ≡ false
+not_true true n = absurd (n refl)
+not_true false n = refl
+
+mod _ (vs : List Node) where
+  -- What a node's pool must show for SafeToNotar(b) (Definition 16), in fifths of stake.
+  abbrev pub SafeToNotar : (Node → Vote) → ℕ → Type 0
+  SafeToNotar g b =
+      (2 * total vs ≤ 5 * stake_of (λ u. is_notar b (g u)) vs)
+      ⊎ ((3 * total vs
+            ≤ 5 * (stake_of (λ u. is_skip (g u)) vs + stake_of (λ u. is_notar b (g u)) vs))
+          × (total vs ≤ 5 * stake_of (λ u. is_notar b (g u)) vs))
+
+  -- One execution across slots, with the rules of Votor (Algorithms 1 and 2) and of the pool
+  -- (Definitions 12, 15 and 16) for correct nodes as hypotheses.
+  pub record Run : Type 0 where
+    -- Blocks: their slots and parents, and the leader window of each slot.
+    pub slot : ℕ → ℕ
+    pub parent : ℕ → ℕ
+    pub win : ℕ → ℕ
+    -- The genesis block, in slot 0. It needs no cert to be a parent: the first window builds
+    -- on it from the start, and a later window that builds on it needs skip certs of the slots
+    -- between, as for any parent.
+    pub genesis : ℕ
+    pub genesis_slot : slot genesis ≡ 0
+    -- Each cert's execution, for Lemma 66: when each node recorded it.
+    pub exec : Cert → Execution vs
+    pub exec_θ : (c : Cert) → (exec c).θ ≡ cert_θ c
+    pub exec_vote : (c : Cert) → (exec c).vote ≡ cert_vote c
+    pub either_notar : (u : Node) (b : ℕ)
+        → In u vs
+        → u.signed (notar_or_fallback b) ≡ (u.signed (notar b) || u.signed (notar_fallback b))
+    pub either_skip : (u : Node) (s : ℕ)
+        → In u vs
+        → u.signed (skip_or_fallback s) ≡ (u.signed (skip s) || u.signed (skip_fallback s))
+    -- Lemma 22: a correct node casts one notarization or skip vote per slot, its first-round
+    -- vote, and signs no other.
+    pub first : Node → ℕ → Vote
+    pub notar_signed : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar b) ≡ is_notar b (first u (slot b))
+    pub skip_signed :
+        (u : Node) (s : ℕ) → In u vs → u.correct ≡ true → u.signed (skip s) ≡ is_skip (first u s)
+    -- `view v s u`: the first-round vote of `u` in slot `s` that node `v` counted when it cast
+    -- its fallback votes of the slot. A pool keeps one such vote of each validator
+    -- (Definition 12), and as signatures can't be forged, a correct validator's is the one it
+    -- cast.
+    pub view : Node → ℕ → Node → Vote
+    pub view_genuine : (v u : Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → (view v s u ≡ abstains) ⊎ (view v s u ≡ first u s)
+    -- Lemma 24: a correct node does not cast both a finalization vote and a fallback vote in
+    -- a slot.
+    pub final_no_fallback : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → (u.signed (final (slot b)) && u.signed (notar_fallback b)) ≡ false
+    pub final_no_skip_fallback : (u : Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → (u.signed (final s) && u.signed (skip_fallback s)) ≡ false
+    -- Algorithm 2, line 19: a correct node casts a finalization vote only after voting to
+    -- notarize a block whose notarization cert it recorded.
+    pub final_notarized : (u : Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (final s) ≡ true
+        → (b : ℕ) × (slot b ≡ s)
+          × (first u s ≡ notarizes b)
+          × ((t : ℕ) × ((exec (notar_cert b)).recorded u ≡ some t))
+    -- Definition 16: a correct node casts a notar-fallback vote for `b` only after
+    -- SafeToNotar(b), which needs a notarization or notar-fallback cert of the parent unless
+    -- `b` is in the first slot of its window. Its conditions only grow with the pool, so they
+    -- still hold in the view.
+    pub safe_to_notar : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar_fallback b) ≡ true
+        → SafeToNotar (view u (slot b)) b
+          × (first_slot win (slot b) ≡ false
+              → ((t : ℕ) × ((exec (notar_cert (parent b))).recorded u ≡ some t))
+                ⊎ ((t : ℕ) × ((exec (fallback_cert (parent b))).recorded u ≡ some t))
+                ⊎ ((t : ℕ) × ((exec (fast_cert (parent b))).recorded u ≡ some t)))
+    -- Definition 16: a correct node casts a skip-fallback vote only after SafeToSkip(s):
+    -- skip(s) + Σ notar(b) − max notar(b) ≥ 40%. As the pool counts one vote per validator,
+    -- the skips and notarizations of blocks other than any `b` then hold 40% of stake.
+    pub safe_to_skip : (u : Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (skip_fallback s) ≡ true
+        → (b : ℕ) → slot b ≡ s
+        → 2 * total vs ≤ 5 * stake_of (λ w. against b (view u s w)) vs
+    -- Algorithm 2, line 11: in a slot that is not first in its window, a correct node votes to
+    -- notarize a block only after voting to notarize its parent in the slot before.
+    pub notar_in_window : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar b) ≡ true
+        → first_slot win (slot b) ≡ false
+        → (slot (parent b) + 1 ≡ slot b)
+          × ((u.signed (notar (parent b)) ≡ true) ⊎ (parent b ≡ genesis))
+    -- Algorithm 2, line 11, and Definition 15: in the first slot of a window, a correct node
+    -- votes to notarize a block only after ParentReady for its parent: a notarization or
+    -- notar-fallback cert of the parent, which is in an earlier slot (Definition 3), unless it
+    -- is the genesis block, and skip certs of the slots between. ParentReady needs strong certs, and a node that records a
+    -- strong cert has recorded the weak one (`strong_cert_has_weak`).
+    pub notar_after_parent_ready : (u : Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (notar b) ≡ true
+        → first_slot win (slot b) ≡ true
+        → (slot (parent b) < slot b)
+          × (((t : ℕ) × ((exec (notar_cert (parent b))).recorded u ≡ some t))
+              ⊎ ((t : ℕ) × ((exec (fallback_cert (parent b))).recorded u ≡ some t))
+              ⊎ (parent b ≡ genesis))
+          × ((s : ℕ)
+              → slot (parent b) < s
+              → s < slot b
+              → (t : ℕ) × ((exec (skip_cert s)).recorded u ≡ some t))
+
+-- A vote that notarizes `b` is `notarizes b`.
+notarizes_of : (b : ℕ) (f : Vote) → is_notar b f ≡ true → f ≡ notarizes b
+notarizes_of b abstains e = absurd (std.Bool.false≢true e)
+notarizes_of b skips e = absurd (std.Bool.false≢true e)
+notarizes_of b (notarizes x) e = ap notarizes ((eqb-eq-true_iff x b).0 e)
+
+-- `notarizes b` notarizes no other block.
+is_notar_other : (b b' : ℕ) → (b' ≡ b → ⊥) → is_notar b' (notarizes b) ≡ false
+is_notar_other b b' ne = not_true _ λ e. ne (sym ((eqb-eq-true_iff b b').0 e))
+
+-- A vote is not both a skip and a notarization.
+skip_notar_apart : (b : ℕ) (f : Vote) → (is_skip f && is_notar b f) ≡ false
+skip_notar_apart b abstains = refl
+skip_notar_apart b skips = refl
+skip_notar_apart b (notarizes x) = refl
+
+-- One validator's part of `apart_le_or`.
+apart_one : (a b : Bool) (s : ℕ)
+    → (a && b) ≡ false
+    → std.Bool.cond a s 0 + std.Bool.cond b s 0 ≤ std.Bool.cond (a || b) s 0
+apart_one true true s h = absurd (std.Bool.true≢false h)
+apart_one true false s h = omega
+apart_one false true s h = omega
+apart_one false false s h = omega
+
+-- The stakes of two tests that no validator passes both add up to that of either.
+pub apart_le_or : (p q : Node → Bool) (vs : List Node)
+    → ((v : Node) → In v vs → (p v && q v) ≡ false)
+    → stake_of p vs + stake_of q vs ≤ stake_of (λ v. p v || q v) vs
+unfolding stake_of
+apart_le_or p q [] h = omega
+apart_le_or p q (v ∷ vs) h =
+    omega (apart_one (p v) (q v) v.stake (h v In.here), apart_le_or p q vs λ w m. h w (In.there m))
+
+-- `a && b` is false if `a` is.
+and_false_left : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and_false_left true b e = absurd (std.Bool.true≢false e)
+and_false_left false b e = refl
+
+and_false_right : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and_false_right true b e = e
+and_false_right false b e = refl
+
+-- `a || b` is false if both are.
+or_both_false : (a b : Bool) → a ≡ false → b ≡ false → (a || b) ≡ false
+or_both_false true b x y = absurd (std.Bool.true≢false x)
+or_both_false false b x y = y
+
+-- A Bool is true or false.
+bool_cases : (c : Bool) → (c ≡ true) ⊎ (c ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+mod _ (vs : List Node) (a : quantumglow.Certs.Assumption1 vs) (r : Run vs) where
+  -- A cert that some correct node recorded.
+  abbrev pub Observed : Cert → Type 0
+  Observed c =
+      (v : Node) × In v vs × (v.correct ≡ true) × (t : ℕ) × ((r.exec c).recorded v ≡ some t)
+
+  -- A correct node finalized `b`: by a fast-finalization cert, or by a finalization cert of
+  -- its slot and its notarization cert (Definition 14).
+  abbrev pub Finalized : ℕ → Type 0
+  Finalized b =
+      Observed (fast_cert b) ⊎ (Observed (final_cert (r.slot b)) × Observed (notar_cert b))
+
+  -- Signatures of 60% of stake on `st` exist.
+  abbrev pub Votes60 : Statement → Type 0
+  Votes60 st = 3 * total vs ≤ 5 * stake_of (λ u. u.signed st) vs
+
+  -- Correct validators with more than 40% of stake voted to notarize `b`.
+  abbrev pub Strong : ℕ → Type 0
+  Strong b = 2 * total vs < 5 * stake_of (λ u. u.signed (notar b) && u.correct) vs
+
+  -- What the proofs of Lemmas 31 to 33 know of a block: the votes of a notarization or
+  -- notar-fallback cert exist, or correct validators with more than 40% of stake voted to
+  -- notarize it.
+  abbrev pub Support : ℕ → Type 0
+  Support b = Votes60 (notar_or_fallback b) ⊎ Strong b
+
+  -- A correct node voted notar-fallback for `b`.
+  abbrev pub FallbackVoter : ℕ → Type 0
+  FallbackVoter b = (u : Node) × In u vs × (u.correct ≡ true) × (u.signed (notar_fallback b) ≡ true)
+
+  -- A correct node voted to notarize `b`.
+  abbrev pub NotarVoter : ℕ → Type 0
+  NotarVoter b = (u : Node) × In u vs × (u.correct ≡ true) × (u.signed (notar b) ≡ true)
+
+  -- A notarization, notar-fallback or fast-finalization cert of `b` that a node recorded.
+  abbrev pub NotarOrFallback : Node → ℕ → Type 0
+  NotarOrFallback u b =
+      ((t : ℕ) × ((r.exec (notar_cert b)).recorded u ≡ some t))
+      ⊎ ((t : ℕ) × ((r.exec (fallback_cert b)).recorded u ≡ some t))
+      ⊎ ((t : ℕ) × ((r.exec (fast_cert b)).recorded u ≡ some t))
+
+  -- Lemma 66: the votes of a cert that a correct node recorded exist.
+  pub cert_votes : (c : Cert)
+      → Observed c
+      → cert_θ c * total vs ≤ 100 * stake_of (λ u. u.signed (cert_vote c)) vs
+  cert_votes c o =
+      let h = votes_before vs (r.exec c) a (suc o.3) o.0 o.3 omega o.1 o.2 o.4 in
+      let h1 =
+        subst (λ θ. θ * total vs ≤ 100 * stake_of (λ u. u.signed (r.exec c).vote) vs) (r.exec_θ c)
+          h in
+      subst (λ st. cert_θ c * total vs ≤ 100 * stake_of (λ u. u.signed st) vs) (r.exec_vote c) h1
+
+  -- Lemma 21: the correct signers of `st` hold more than 40% of stake if 60% signed it.
+  pub correct_signers :
+      (st : Statement) → Votes60 st → 2 * total vs < 5 * stake_of (λ u. u.signed st && u.correct) vs
+  correct_signers st v = omega (signers_le_correct_and_byzantine (λ u. u.signed st) vs)
+
+  -- A notarization's signers are signers of the notar-fallback cert's votes too.
+  pub notar_backs : (b : ℕ) → Votes60 (notar b) → Votes60 (notar_or_fallback b)
+  notar_backs b v = omega (
+      stake_of_mono (λ u. u.signed (notar b)) (λ u. u.signed (notar_or_fallback b)) vs
+        λ u m e. r.either_notar u b m ∙ or_left _ _ e)
+
+  -- A correct validator's signed notarization is its first-round vote.
+  pub first_of_notar : (u : Node) (b : ℕ)
+      → In u vs
+      → u.correct ≡ true
+      → u.signed (notar b) ≡ true
+      → r.first u (r.slot b) ≡ notarizes b
+  first_of_notar u b m c e = notarizes_of b _ (sym (r.notar_signed u b m c) ∙ e)
+
+  -- Lemma 22: a correct validator that voted to notarize `b` signed no notarization of another
+  -- block of the slot, and no skip.
+  pub notar_excludes : (u : Node) (b b' : ℕ)
+      → In u vs
+      → u.correct ≡ true
+      → r.first u (r.slot b) ≡ notarizes b
+      → r.slot b' ≡ r.slot b
+      → (b' ≡ b → ⊥)
+      → u.signed (notar b') ≡ false
+  notar_excludes u b b' m c f s ne =
+      r.notar_signed u b' m c
+      ∙ ap (λ x. is_notar b' (r.first u x)) s
+      ∙ ap (is_notar b') f
+      ∙ is_notar_other b b' ne
+
+  pub notar_excludes_skip : (u : Node) (b : ℕ)
+      → In u vs
+      → u.correct ≡ true
+      → r.first u (r.slot b) ≡ notarizes b
+      → u.signed (skip (r.slot b)) ≡ false
+  notar_excludes_skip u b m c f = r.skip_signed u (r.slot b) m c ∙ ap is_skip f
+
+  -- Lemma 25: if 60% of stake signed the notarization of `b`, correct validators with more
+  -- than 40% of stake did not vote to notarize another block of the slot.
+  pub notar_conflict :
+      (b x : ℕ) → Votes60 (notar b) → Strong x → r.slot x ≡ r.slot b → (x ≡ b → ⊥) → ⊥
+  notar_conflict b x v st s ne = absurd (omega (
+        disjoint_le (λ u. u.signed (notar b)) (λ u. u.signed (notar x) && u.correct) vs
+          λ u m. elim (bool_cases (u.signed (notar x) && u.correct)) [
+            | inl e ↦
+                let p = both _ _ e in
+                let f = first_of_notar u x m p.1 p.0 in
+                let ne' : (b ≡ x) → ⊥ = λ q. ne (sym q) in
+                and_false_left _ _ (notar_excludes u x b m p.1 f (sym s) ne')
+            | inr e ↦ and_false_right _ _ e
+          ]))
+
+  -- Lemma 26: two notarizations of a slot, each signed by 60% of stake, are of one block.
+  pub one_notarized :
+      (b x : ℕ) → Votes60 (notar b) → Votes60 (notar x) → r.slot x ≡ r.slot b → x ≡ b
+  one_notarized b x vb vx s = elim (decide x b) [
+    | inl e ↦ e
+    | inr ne ↦ absurd (notar_conflict b x vb (correct_signers (notar x) vx) s ne)
+  ]
+
+  -- `a && c` false with `a` true leaves `c` false.
+  and_true_false : (x y : Bool) → (x && y) ≡ false → x ≡ true → y ≡ false
+  and_true_false true y e t = e
+  and_true_false false y e t = absurd (std.Bool.false≢true t)
+
+  -- The votes of a recorded cert of threshold 60% or more hold 60% of stake.
+  pub votes60_of : (c : Cert) → Observed c → Votes60 (cert_vote c)
+  votes60_of (notar_cert b) o = omega (cert_votes (notar_cert b) o)
+  votes60_of (fallback_cert b) o = omega (cert_votes (fallback_cert b) o)
+  votes60_of (skip_cert s) o = omega (cert_votes (skip_cert s) o)
+  votes60_of (final_cert s) o = omega (cert_votes (final_cert s) o)
+  votes60_of (fast_cert b) o = omega (cert_votes (fast_cert b) o)
+
+  -- A correct validator that voted to notarize `b` shows in any view of the slot as that vote
+  -- or as missing.
+  pub view_of_voter : (v w : Node) (b : ℕ)
+      → In w vs
+      → w.correct ≡ true
+      → r.first w (r.slot b) ≡ notarizes b
+      → (r.view v (r.slot b) w ≡ abstains) ⊎ (r.view v (r.slot b) w ≡ notarizes b)
+  view_of_voter v w b m c f = elim (r.view_genuine v w (r.slot b) m c) [
+    | inl e ↦ inl e
+    | inr e ↦ inr (e ∙ f)
+  ]
+
+  -- What a finalized block's slot guarantees (Lemmas 23 and 28): correct validators with more
+  -- than 40% of stake voted to notarize `b`, and signed no notar-fallback vote for another
+  -- block of the slot, and no skip-fallback vote.
+  abbrev pub Guard : ℕ → Type 0
+  Guard b =
+      (w : Node → Bool) × (2 * total vs < 5 * stake_of (λ u. w u && u.correct) vs)
+      × ((u : Node) → In u vs → u.correct ≡ true → w u ≡ true → r.first u (r.slot b) ≡ notarizes b)
+      × ((u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → w u ≡ true
+          → (x : ℕ) → r.slot x ≡ r.slot b
+          → (x ≡ b → ⊥)
+          → u.signed (notar_fallback x) ≡ false)
+      × ((u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → w u ≡ true
+          → u.signed (skip_fallback (r.slot b)) ≡ false)
+
+  -- Lemmas 23 and 28, (i) and (ii): no other block of a guarded slot has the votes of a
+  -- notar-fallback cert.
+  pub guard_backed_conflict : (b : ℕ)
+      → Guard b
+      → (x : ℕ) → r.slot x ≡ r.slot b
+      → (x ≡ b → ⊥)
+      → Votes60 (notar_or_fallback x)
+      → ⊥
+  guard_backed_conflict b g x s ne v = absurd (omega (
+        disjoint_le (λ u. u.signed (notar_or_fallback x)) (λ u. g.0 u && u.correct) vs
+          λ u m. elim (bool_cases (g.0 u && u.correct)) [
+            | inl e ↦
+                let p = both _ _ e in
+                let f = g.2 u m p.1 p.0 in
+                and_false_left _ _ (
+                  r.either_notar u x m
+                  ∙ or_both_false _ _ (notar_excludes u b x m p.1 f s ne) (g.3 u m p.1 p.0 x s ne))
+            | inr e ↦ and_false_right _ _ e
+          ]))
+
+  -- Lemmas 23 and 28, (iii): a guarded slot has no skip cert's votes.
+  pub guard_skip_conflict : (b : ℕ) → Guard b → Votes60 (skip_or_fallback (r.slot b)) → ⊥
+  guard_skip_conflict b g v = absurd (omega (
+        disjoint_le (λ u. u.signed (skip_or_fallback (r.slot b))) (λ u. g.0 u && u.correct) vs
+          λ u m. elim (bool_cases (g.0 u && u.correct)) [
+            | inl e ↦
+                let p = both _ _ e in
+                let f = g.2 u m p.1 p.0 in
+                and_false_left _ _ (
+                  r.either_skip u (r.slot b) m
+                  ∙ or_both_false _ _ (notar_excludes_skip u b m p.1 f) (g.4 u m p.1 p.0))
+            | inr e ↦ and_false_right _ _ e
+          ]))
+
+  -- Lemma 23: a fast-finalized block's notarization voters guard its slot. They hold more than
+  -- 60% of stake, so no view of the slot leaves 40% for SafeToNotar(x) or SafeToSkip.
+  pub fast_guard : (b : ℕ) → Observed (fast_cert b) → Guard b
+  fast_guard b o =
+      let big : 3 * total vs < 5 * stake_of (λ u. u.signed (notar b) && u.correct) vs =
+        omega (cert_votes (fast_cert b) o,
+          signers_le_correct_and_byzantine (λ u. u.signed (notar b)) vs) in
+      let voter : (u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → u.signed (notar b) ≡ true
+          → r.first u (r.slot b) ≡ notarizes b =
+        λ u m c e. first_of_notar u b m c e in
+      let no_fallback : (u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → u.signed (notar b) ≡ true
+          → (x : ℕ) → r.slot x ≡ r.slot b
+          → (x ≡ b → ⊥)
+          → u.signed (notar_fallback x) ≡ false =
+        λ u m c e x s ne. not_true _ λ nf.
+          let g = r.view u (r.slot x) in
+          let apart =
+            apart_le_or (λ w. is_skip (g w)) (λ w. is_notar x (g w)) vs
+              λ w i. skip_notar_apart x (g w) in
+          let outside =
+            disjoint_le (λ w. is_skip (g w) || is_notar x (g w))
+              (λ w. w.signed (notar b) && w.correct) vs
+              λ w i. elim (bool_cases (w.signed (notar b) && w.correct)) [
+                | inl q ↦
+                    let pq = both _ _ q in
+                    let seen = view_of_voter u w b i pq.1 (voter w i pq.1 pq.0) in
+                    let seen' =
+                      subst (λ y. (r.view u y w ≡ abstains) ⊎ (r.view u y w ≡ notarizes b)) (sym s)
+                        seen in
+                    and_false_left _ _ (elim seen' [
+                      | inl z ↦ ap (λ f. is_skip f || is_notar x f) z
+                      | inr z ↦ ap (λ f. is_skip f || is_notar x f) z ∙ is_notar_other b x ne
+                    ])
+                | inr q ↦ and_false_right _ _ q
+              ] in
+          elim (r.safe_to_notar u x m c nf).0 [
+            | inl h ↦ absurd (omega (apart, outside, big, h))
+            | inr h ↦ absurd (omega (apart, outside, big, h.0))
+          ] in
+      let no_skip_fallback : (u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → u.signed (notar b) ≡ true
+          → u.signed (skip_fallback (r.slot b)) ≡ false =
+        λ u m c e. not_true _ λ sf.
+          let h = r.safe_to_skip u (r.slot b) m c sf b refl in
+          let outside =
+            disjoint_le (λ w. against b (r.view u (r.slot b) w))
+              (λ w. w.signed (notar b) && w.correct) vs
+              λ w i. elim (bool_cases (w.signed (notar b) && w.correct)) [
+                | inl q ↦
+                    let pq = both _ _ q in
+                    and_false_left _ _ (elim (view_of_voter u w b i pq.1 (voter w i pq.1 pq.0)) [
+                      | inl z ↦ ap (against b) z
+                      | inr z ↦ ap (against b) z ∙ ap not ((eqb-eq-true_iff b b).1 refl)
+                    ])
+                | inr q ↦ and_false_right _ _ q
+              ] in
+          absurd (omega (outside, big, h)) in
+      (λ u. u.signed (notar b), omega big, voter, no_fallback, no_skip_fallback)
+
+  -- Lemma 28: a slow-finalized block's finalization voters guard its slot. Each voted to
+  -- notarize the block whose notarization cert it recorded, which is `b` (Lemma 26), and
+  -- casts no fallback vote in the slot (Lemma 24).
+  pub slow_guard : (b : ℕ) → Observed (final_cert (r.slot b)) → Observed (notar_cert b) → Guard b
+  slow_guard b of on =
+      let w : Node → Bool = λ u. u.signed (final (r.slot b)) in
+      let nb = votes60_of (notar_cert b) on in
+      let voter : (u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → w u ≡ true
+          → r.first u (r.slot b) ≡ notarizes b =
+        λ u m c e.
+          let n = r.final_notarized u (r.slot b) m c e in
+          let other = votes60_of (notar_cert n.0) (u, m, c, n.3.0, n.3.1) in
+          let same = one_notarized b n.0 nb other n.1 in n.2 ∙ ap notarizes same in
+      let no_fallback : (u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → w u ≡ true
+          → (x : ℕ) → r.slot x ≡ r.slot b
+          → (x ≡ b → ⊥)
+          → u.signed (notar_fallback x) ≡ false =
+        λ u m c e x s ne.
+          and_true_false _ _ (r.final_no_fallback u x m c)
+            (subst (λ y. u.signed (final y) ≡ true) (sym s) e) in
+      let no_skip_fallback : (u : Node)
+          → In u vs
+          → u.correct ≡ true
+          → w u ≡ true
+          → u.signed (skip_fallback (r.slot b)) ≡ false =
+        λ u m c e. and_true_false _ _ (r.final_no_skip_fallback u (r.slot b) m c) e in
+      (w, correct_signers (final (r.slot b)) (votes60_of (final_cert (r.slot b)) of), voter,
+        no_fallback, no_skip_fallback)
+
+  pub finalized_guard : (b : ℕ) → Finalized b → Guard b
+  finalized_guard b f = elim f [ inl o ↦ fast_guard b o | inr p ↦ slow_guard b p.0 p.1 ]
+
+  -- Lemma 27: 60% of stake signed a finalized block's notarization.
+  pub finalized_notarized : (b : ℕ) → Finalized b → Votes60 (notar b)
+  finalized_notarized b f = elim f [
+    | inl o ↦ omega (cert_votes (fast_cert b) o)
+    | inr p ↦ votes60_of (notar_cert b) p.1
+  ]
+
+  -- Zero, or positive.
+  zero_or_positive : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+  zero_or_positive zero = inl refl
+  zero_or_positive (suc n) = inr omega
+
+  -- Below, or not.
+  lt_or_ge : (x y : ℕ) → (x < y) ⊎ (y ≤ x)
+  lt_or_ge x y = elim (bool_cases (ltb x y)) [
+    | inl e ↦ inl ((ltb-eq-true_iff x y).0 e)
+    | inr e ↦
+        let no : x < y → ⊥ = λ l. std.Bool.false≢true (sym e ∙ (ltb-eq-true_iff x y).1 l) in
+        inr (omega no)
+  ]
+
+  -- The votes of a recorded notarization, notar-fallback or fast-finalization cert exist.
+  pub recorded_support : (u : Node) (b : ℕ)
+      → In u vs
+      → u.correct ≡ true
+      → NotarOrFallback u b
+      → Votes60 (notar_or_fallback b)
+  recorded_support u b m c h = elim h [
+    | inl q ↦ notar_backs b (votes60_of (notar_cert b) (u, m, c, q.0, q.1))
+    | inr q ↦ elim q [
+      | inl q' ↦ votes60_of (fallback_cert b) (u, m, c, q'.0, q'.1)
+      | inr q' ↦ notar_backs b (omega (cert_votes (fast_cert b) (u, m, c, q'.0, q'.1)))
+    ]
+  ]
+
+  -- Lemma 29, for one notar-fallback vote: SafeToNotar(b) needs notarization votes of 20% of
+  -- stake for `b`, more than byzantine validators hold, so a correct validator cast one.
+  pub fallback_has_voter : (b : ℕ) → FallbackVoter b → NotarVoter b
+  fallback_has_voter b fv =
+      let g = r.view fv.0 (r.slot b) in
+      let seen : total vs ≤ 5 * stake_of (λ w. is_notar b (g w)) vs =
+        elim (r.safe_to_notar fv.0 b fv.1 fv.2 fv.3).0 [ inl h ↦ omega h | inr h ↦ omega h.1 ] in
+      let w =
+        signer_of_positive (λ w. is_notar b (g w) && w.correct) vs
+          (omega (seen, a, signers_le_correct_and_byzantine (λ w. is_notar b (g w)) vs)) in
+      let p = both _ _ w.2 in
+      let first_vote : is_notar b (r.first w.0 (r.slot b)) ≡ true =
+        elim (r.view_genuine fv.0 w.0 (r.slot b) w.1 p.1) [
+          | inl z ↦ absurd (std.Bool.false≢true (sym (ap (is_notar b) z) ∙ p.0))
+          | inr z ↦ sym (ap (is_notar b) z) ∙ p.0
+        ] in
+      (w.0, w.1, p.1, r.notar_signed w.0 b w.1 p.1 ∙ first_vote)
+
+  -- Lemma 31, its case split: if the votes of a notar-fallback cert of `b` exist, correct
+  -- validators with more than 40% of stake voted to notarize `b`, or a correct node voted
+  -- notar-fallback for it.
+  pub support_cases : (b : ℕ) → Votes60 (notar_or_fallback b) → Strong b ⊎ FallbackVoter b
+  support_cases b v =
+      let cs = correct_signers (notar_or_fallback b) v in
+      elim (zero_or_positive (stake_of (λ u. u.signed (notar_fallback b) && u.correct) vs)) [
+        | inl z ↦ inl (
+            omega (cs, z,
+              stake_of_cover (λ u. u.signed (notar_or_fallback b) && u.correct)
+                (λ u. u.signed (notar b) && u.correct)
+                (λ u. u.signed (notar_fallback b) && u.correct) vs
+                λ u m e.
+                  let p = both _ _ e in
+                  let o = sym (r.either_notar u b m) ∙ p.0 in
+                  elim (bool_cases (u.signed (notar b))) [
+                    | inl q ↦ or_left _ _ (subst (λ x. (x && u.correct) ≡ true) (sym q) p.1)
+                    | inr q ↦
+                        let fb : u.signed (notar_fallback b) ≡ true =
+                          subst (λ x. (x || u.signed (notar_fallback b)) ≡ true) q o in
+                        or_right _ _ (subst (λ x. (x && u.correct) ≡ true) (sym fb) p.1)
+                  ]))
+        | inr pos ↦
+            let w = signer_of_positive (λ u. u.signed (notar_fallback b) && u.correct) vs pos in
+            let p = both _ _ w.2 in inr (w.0, w.1, p.1, p.0)
+      ]
+
+  -- Lemma 29: a supported block has a correct notarization voter.
+  pub support_voter : (b : ℕ) → Support b → NotarVoter b
+  support_voter b sp =
+      let strong_voter : Strong b → NotarVoter b = λ st.
+        let w = signer_of_positive (λ u. u.signed (notar b) && u.correct) vs (omega st) in
+        let p = both _ _ w.2 in (w.0, w.1, p.1, p.0) in
+      elim sp [
+        | inl v ↦ elim (support_cases b v) [
+          | inl st ↦ strong_voter st
+          | inr fv ↦ fallback_has_voter b fv
+        ]
+        | inr st ↦ strong_voter st
+      ]
+
+  -- Lemmas 30 and 31, one step: the parent of a supported block that is not in the first slot
+  -- of its window is in the slot before, and supported.
+  pub parent_support : (b : ℕ)
+      → Support b
+      → first_slot r.win (r.slot b) ≡ false
+      → (r.slot (r.parent b) + 1 ≡ r.slot b) × (Support (r.parent b) ⊎ (r.parent b ≡ r.genesis))
+  parent_support b sp nf =
+      let w = support_voter b sp in
+      let adjacent = (r.notar_in_window w.0 b w.1 w.2 w.3 nf).0 in
+      let strong_parent : Strong b → Support (r.parent b) ⊎ (r.parent b ≡ r.genesis) = λ st.
+        elim (decide (r.parent b) r.genesis) [
+          | inl gen ↦ inr gen
+          | inr ng ↦ inl (inr (
+                omega (st,
+                  stake_of_mono (λ u. u.signed (notar b) && u.correct)
+                    (λ u. u.signed (notar (r.parent b)) && u.correct) vs
+                    λ u m e.
+                      let p = both _ _ e in
+                      let voted : u.signed (notar (r.parent b)) ≡ true =
+                        elim (r.notar_in_window u b m p.1 p.0 nf).1 [
+                          | inl x ↦ x
+                          | inr x ↦ absurd (ng x)
+                        ] in
+                      subst (λ x. (x && u.correct) ≡ true) (sym voted) p.1)))
+        ] in
+      let fallback_parent : FallbackVoter b → Support (r.parent b) ⊎ (r.parent b ≡ r.genesis) =
+        λ fv. inl (inl (
+            recorded_support fv.0 (r.parent b) fv.1 fv.2
+              ((r.safe_to_notar fv.0 b fv.1 fv.2 fv.3).1 nf))) in
+      (adjacent,
+        elim sp [
+          | inl v ↦ elim (support_cases b v) [
+            | inl st ↦ strong_parent st
+            | inr fv ↦ fallback_parent fv
+          ]
+          | inr st ↦ strong_parent st
+        ])
+
+  -- Slot 0 is first in its window.
+  slot_zero_first : first_slot r.win 0 ≡ true
+  unfolding first_slot
+  slot_zero_first = or_left (eqb 0 0) (ltb (r.win (0 - 1)) (r.win 0)) ((eqb-eq-true_iff 0 0).1 refl)
+
+  -- No block of slot 0 is notarized: a correct voter would need its parent in an earlier slot.
+  pub nothing_in_slot_zero : (b : ℕ) → Votes60 (notar b) → r.slot b ≡ 0 → ⊥
+  nothing_in_slot_zero b v z =
+      let w =
+        signer_of_positive (λ u. u.signed (notar b) && u.correct) vs
+          (omega (correct_signers (notar b) v)) in
+      let p = both _ _ w.2 in
+      let fs = subst (λ s. first_slot r.win s ≡ true) (sym z) slot_zero_first in
+      absurd (omega ((r.notar_after_parent_ready w.0 b w.1 p.1 p.0 fs).0, z))
+
+  -- Lemmas 32 and 33: every supported block in the slot of a finalized block `b` or later
+  -- descends from `b`. By induction over slots: a supported block in the slot of `b` is `b`
+  -- (Lemmas 23, 25 and 28); the parent of one in a later slot of its window is supported
+  -- (Lemma 31); and the parent of one in the first slot of a later window has a
+  -- notarization or notar-fallback cert, and is not before `b`, as the skip cert of the slot
+  -- of `b` ParentReady would then need can't exist.
+  pub descends : (b : ℕ)
+      → Guard b
+      → Votes60 (notar b)
+      → (n k : ℕ) → r.slot k < n
+      → r.slot b ≤ r.slot k
+      → Support k
+      → Ancestor r.parent b k
+  descends b g nb zero k lt le sp = absurd omega
+  descends b g nb (suc n) k lt le sp = elim (decide (r.slot k) (r.slot b)) [
+    | inl e ↦ elim (decide k b) [
+      | inl same ↦ subst (λ y. Ancestor r.parent b y) (sym same) itself
+      | inr ne ↦ absurd (elim sp [
+        | inl v ↦ guard_backed_conflict b g k e ne v
+        | inr st ↦ notar_conflict b k nb st e ne
+      ])
+    ]
+    | inr later ↦ elim (bool_cases (first_slot r.win (r.slot k))) [
+      | inl fs ↦
+          let w = support_voter k sp in
+          let pr = r.notar_after_parent_ready w.0 k w.1 w.2 w.3 fs in
+          elim (lt_or_ge (r.slot (r.parent k)) (r.slot b)) [
+            | inl before ↦
+                let q = pr.2 (r.slot b) before (omega (le, later)) in
+                absurd (
+                  guard_skip_conflict b g
+                    (votes60_of (skip_cert (r.slot b)) (w.0, w.1, w.2, q.0, q.1)))
+            | inr after ↦ elim pr.1 [
+              | inl q ↦ up (
+                  descends b g nb n (r.parent k) (omega (lt, pr.0)) after
+                    (inl (recorded_support w.0 (r.parent k) w.1 w.2 (inl q))))
+              | inr q ↦ elim q [
+                | inl q' ↦ up (
+                    descends b g nb n (r.parent k) (omega (lt, pr.0)) after
+                      (inl (recorded_support w.0 (r.parent k) w.1 w.2 (inr (inl q')))))
+                | inr gen ↦
+                    absurd
+                      (nothing_in_slot_zero b nb (omega (after, ap r.slot gen ∙ r.genesis_slot)))
+              ]
+            ]
+          ]
+      | inr nf ↦
+          let ps = parent_support k sp nf in
+          elim ps.1 [
+            | inl sp' ↦
+                up (descends b g nb n (r.parent k) (omega (lt, ps.0)) (omega (le, later, ps.0)) sp')
+            | inr gen ↦ absurd (
+                nothing_in_slot_zero b nb (omega (le, later, ps.0, ap r.slot gen ∙ r.genesis_slot)))
+          ]
+    ]
+  ]
+
+  -- Theorems 1 and 3 (safety): if correct nodes finalize `b` and `b'` with
+  -- `slot b ≤ slot b'`, then `b` is an ancestor of `b'`.
+  pub safety :
+      (b b' : ℕ) → Finalized b → Finalized b' → r.slot b ≤ r.slot b' → Ancestor r.parent b b'
+  safety b b' f f' le =
+      descends b (finalized_guard b f) (finalized_notarized b f) (suc (r.slot b')) b' omega le
+        (inl (notar_backs b' (finalized_notarized b' f')))
+
+-- An execution that meets every hypothesis of `Run` and finalizes a block, so `safety` is not
+-- true merely because its hypotheses can't hold together. One correct validator holds all
+-- stake, all slots are one window, block `n` is in slot `n` with parent `n - 1`, and the validator
+-- votes to notarize and finalize block 1, built on the genesis block 0, and records both certs.
+example_signs : Statement → Bool
+example_signs (notar b) = eqb 1 b
+example_signs (notar_fallback b) = false
+example_signs (notar_or_fallback b) = eqb 1 b
+example_signs (skip s) = false
+example_signs (skip_fallback s) = false
+example_signs (skip_or_fallback s) = false
+example_signs (final s) = eqb 1 s
+
+pub voter : Node
+voter = record { stake = 1; correct = true; signed = example_signs }
+
+-- It records the notarization and finalization certs of block 1 at time 0, and no other.
+example_recorded : Cert → Option ℕ
+example_recorded (notar_cert b) = std.Bool.cond (eqb 1 b) (some 0) none
+example_recorded (fallback_cert b) = none
+example_recorded (skip_cert s) = none
+example_recorded (final_cert s) = std.Bool.cond (eqb 1 s) (some 0) none
+example_recorded (fast_cert b) = none
+
+-- The only validator is the voter.
+only_voter : (u : Node) → In u [ voter ] → u ≡ voter
+only_voter u In.here = refl
+only_voter u (In.there i) = elim i [ ]
+
+-- A cond that gives `some t` had a true condition.
+cond_some : (c : Bool) (t : ℕ) → std.Bool.cond c (some 0) none ≡ some t → c ≡ true
+cond_some true t e = refl
+cond_some false t e = absurd (none-ne-some t e)
+
+-- One validator's stake on a statement it signed.
+cond_one : (c : Bool) → c ≡ true → ◌≡◌ {A = ℕ} (std.Bool.cond c 1 0) 1
+cond_one true e = refl
+cond_one false e = absurd (std.Bool.false≢true e)
+
+-- The voter's votes are of all stake.
+voter_votes : (st : Statement)
+    → example_signs st ≡ true
+    → 60 * total [ voter ] ≤ 100 * stake_of (λ u. u.signed st) [ voter ]
+unfolding total stake_of voter
+voter_votes st e = omega (cond_one (example_signs st) e)
+
+example_votes : (c : Cert) (t : ℕ)
+    → example_recorded c ≡ some t
+    → cert_θ c * total [ voter ] ≤ 100 * stake_of (λ u. u.signed (cert_vote c)) [ voter ]
+unfolding example_recorded example_signs
+example_votes (notar_cert b) t e = voter_votes (notar b) (cond_some (eqb 1 b) t e)
+example_votes (fallback_cert b) t e = absurd (none-ne-some t e)
+example_votes (skip_cert s) t e = absurd (none-ne-some t e)
+example_votes (final_cert s) t e = voter_votes (final s) (cond_some (eqb 1 s) t e)
+example_votes (fast_cert b) t e = absurd (none-ne-some t e)
+
+example_exec : Cert → Execution [ voter ]
+example_exec c = record {
+  θ = cert_θ c;
+  vote = cert_vote c;
+  approval = final 0;
+  recorded = λ u. example_recorded c;
+  approved_before = λ v t u. false;
+  records_on = λ v t m cv rc. inl (example_votes c t rc);
+  approves_after = λ v t u m cv ab. absurd (std.Bool.false≢true ab);
+}
+
+-- The voter's first-round vote: block 1 in slot 1, and nothing in other slots.
+example_first : Node → ℕ → Vote
+example_first u s = std.Bool.cond (eqb 1 s) (notarizes 1) abstains
+
+-- Its notarization votes are its first-round votes.
+notar_first :
+    (c : Bool) (b : ℕ) → eqb 1 b ≡ c → eqb 1 b ≡ is_notar b (std.Bool.cond c (notarizes 1) abstains)
+notar_first true b e = refl
+notar_first false b e = e
+
+skip_first : (c : Bool) → false ≡ is_skip (std.Bool.cond c (notarizes 1) abstains)
+skip_first true = refl
+skip_first false = refl
+
+-- The voter finalizes only slot 1.
+final_one : (s : ℕ) → eqb 1 s ≡ true → s ≡ 1
+final_one s e = sym ((eqb-eq-true_iff 1 s).0 e)
+
+-- Slot 1 is first in its window.
+-- In one window, slot 1 is not first.
+one_not_first : first_slot (λ s. 0) 1 ≡ false
+unfolding first_slot
+one_not_first = refl
+
+-- `x || false` is `x`.
+or_false_right : (x : Bool) → x ≡ (x || false)
+or_false_right true = refl
+or_false_right false = refl
+
+pub example_run : Run [ voter ]
+unfolding example_signs example_recorded voter example_exec example_first
+example_run = record {
+  slot = λ b. b;
+  parent = λ b. b - 1;
+  win = λ s. 0;
+  genesis = 0;
+  genesis_slot = refl;
+  exec = example_exec;
+  exec_θ = λ c. refl;
+  exec_vote = λ c. refl;
+  either_notar = λ u b m.
+      subst
+        (λ w. w.signed (notar_or_fallback b) ≡ (w.signed (notar b) || w.signed (notar_fallback b)))
+        (sym (only_voter u m)) (or_false_right (eqb 1 b));
+  either_skip = λ u s m.
+      subst (λ w. w.signed (skip_or_fallback s) ≡ (w.signed (skip s) || w.signed (skip_fallback s)))
+        (sym (only_voter u m)) refl;
+  first = example_first;
+  notar_signed = λ u b m c.
+      subst (λ w. w.signed (notar b) ≡ is_notar b (example_first w b)) (sym (only_voter u m))
+        (notar_first (eqb 1 b) b refl);
+  skip_signed = λ u s m c.
+      subst (λ w. w.signed (skip s) ≡ is_skip (example_first w s)) (sym (only_voter u m))
+        (skip_first (eqb 1 s));
+  view = λ v s u. example_first u s;
+  view_genuine = λ v u s m c. inr refl;
+  final_no_fallback = λ u b m c.
+      subst (λ w. (w.signed (final b) && w.signed (notar_fallback b)) ≡ false)
+        (sym (only_voter u m)) (and_false_right (eqb 1 b) false refl);
+  final_no_skip_fallback = λ u s m c.
+      subst (λ w. (w.signed (final s) && w.signed (skip_fallback s)) ≡ false) (sym (only_voter u m))
+        (and_false_right (eqb 1 s) false refl);
+  final_notarized = λ u s m c e.
+      let one = final_one s (subst (λ w. w.signed (final s) ≡ true) (only_voter u m) e) in
+      (1, sym one, ap (example_first u) one ∙ refl, (0, refl));
+  safe_to_notar = λ u b m c e. absurd (std.Bool.false≢true
+        (subst (λ w. w.signed (notar_fallback b) ≡ true) (only_voter u m) e));
+  safe_to_skip = λ u s m c e. absurd (std.Bool.false≢true
+        (subst (λ w. w.signed (skip_fallback s) ≡ true) (only_voter u m) e));
+  notar_in_window = λ u b m c e nf.
+      let one = final_one b (subst (λ w. w.signed (notar b) ≡ true) (only_voter u m) e) in
+      (omega one, inr (omega one));
+  notar_after_parent_ready = λ u b m c e fs.
+      let one = final_one b (subst (λ w. w.signed (notar b) ≡ true) (only_voter u m) e) in
+      absurd (std.Bool.false≢true
+        (sym one_not_first ∙ subst (λ x. first_slot (λ s. 0) x ≡ true) one fs));
+}
+
+-- In the example, correct validators hold all stake.
+pub example_assumption : quantumglow.Certs.Assumption1 [ voter ]
+unfolding quantumglow.Stake.byzantine total voter
+example_assumption = omega
+
+-- And a correct node finalizes block 1, by the slow path.
+pub example_finalized : Finalized [ voter ] example_assumption example_run 1
+unfolding example_run example_exec example_recorded voter
+example_finalized = inr ((voter, In.here, refl, 0, refl), (voter, In.here, refl, 0, refl))
+
+-- So `safety` applies to the example: block 1 descends from itself.
+pub example_safety : Ancestor (λ b. b - 1) 1 1
+unfolding example_run
+example_safety =
+    safety [ voter ] example_assumption example_run 1 1 example_finalized example_finalized omega

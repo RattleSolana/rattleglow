@@ -1,6 +1,8 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Domain newtypes, such as [`Slot`], [`Stake`] and [`ValidatorIndex`].
+
 pub mod fraction;
 pub mod slice;
 pub mod slice_index;

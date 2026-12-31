@@ -1,0 +1,93 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The target-sum property that WOTS-TS rests on (white paper v1.2, Section 5.2): two position
+-- vectors with the same sum never dominate each other unless they are equal. A signature
+-- reveals each hash chain at its position, and anyone can walk a chain forward but, as the
+-- hash is one-way, not back. So what a signature lets anyone compute are the chain values at
+-- positions that dominate its own, and among those only its own positions hit the target sum.
+--
+-- `crypto::wots::positions` in the Rust code returns positions only if they sum to
+-- `TARGET_SUM`, and `verify` walks each revealed value from its position to the chain end.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The sum of the positions.
+unfoldable pub sum : List ℕ → ℕ
+sum [] = 0
+sum (x ∷ xs) = x + sum xs
+
+-- `ys` dominates `xs`: the lists have the same length, and each position of `ys` is at least
+-- that of `xs`. These are the positions whose chain values walking forward from `xs` gives.
+abbrev pub Dominates : List ℕ → List ℕ → Type 0
+Dominates [] [] = Unit {0}
+Dominates [] (y ∷ ys) = ⊥
+Dominates (x ∷ xs) [] = ⊥
+Dominates (x ∷ xs) (y ∷ ys) = (x ≤ y) × Dominates xs ys
+
+-- Each list dominates itself.
+pub dominates_refl : (xs : List ℕ) → Dominates xs xs
+dominates_refl [] = tt
+dominates_refl (x ∷ xs) = (omega, dominates_refl xs)
+
+-- Domination is transitive: walking forward twice is walking forward.
+pub dominates_trans : (xs ys zs : List ℕ) → Dominates xs ys → Dominates ys zs → Dominates xs zs
+dominates_trans [] [] [] d e = tt
+dominates_trans [] [] (z ∷ zs) d e = absurd e
+dominates_trans [] (y ∷ ys) zs d e = absurd d
+dominates_trans (x ∷ xs) [] zs d e = absurd d
+dominates_trans (x ∷ xs) (y ∷ ys) [] d e = absurd e
+dominates_trans (x ∷ xs) (y ∷ ys) (z ∷ zs) d e =
+    (omega (d.0, e.0), dominates_trans xs ys zs d.1 e.1)
+
+-- A dominating list has at least the sum.
+pub sum_le : (xs ys : List ℕ) → Dominates xs ys → sum xs ≤ sum ys
+unfolding sum
+sum_le [] [] d = omega
+sum_le [] (y ∷ ys) d = absurd d
+sum_le (x ∷ xs) [] d = absurd d
+sum_le (x ∷ xs) (y ∷ ys) d = omega (d.0, sum_le xs ys d.1)
+
+-- Non-domination: a list that dominates another with the same sum is that list.
+pub non_domination : (xs ys : List ℕ) → Dominates xs ys → sum xs ≡ sum ys → xs ≡ ys
+unfolding sum
+non_domination [] [] d e = refl
+non_domination [] (y ∷ ys) d e = absurd d
+non_domination (x ∷ xs) [] d e = absurd d
+non_domination (x ∷ xs) (y ∷ ys) d e =
+    let le = sum_le xs ys d.1 in
+    let head : x ≡ y = omega (d.0, le, e) in
+    let tail = non_domination xs ys d.1 (omega (d.0, le, e)) in
+    ap (λ z. z ∷ xs) head ∙ ap (λ zs. y ∷ zs) tail
+
+-- And strictly: a dominating list other than the list itself has a larger sum.
+pub dominating_sum_grows : (xs ys : List ℕ) → Dominates xs ys → (xs ≡ ys → ⊥) → sum xs < sum ys
+dominating_sum_grows xs ys d ne =
+    let le = sum_le xs ys d in
+    let no_eq : sum xs ≡ sum ys → ⊥ = λ e. ne (non_domination xs ys d e) in omega (le, no_eq)
+
+-- The forgery bound: from one signature on positions `xs` summing to `t`, any positions `ys`
+-- that walking forward reaches and that also sum to `t` are `xs`. So a signature that
+-- verifies on another message needs that message, with some randomness and counter, to hash
+-- to the very same positions.
+pub forgery_repeats_positions :
+    (t : ℕ) (xs ys : List ℕ) → sum xs ≡ t → sum ys ≡ t → Dominates xs ys → ys ≡ xs
+forgery_repeats_positions t xs ys sx sy d = sym (non_domination xs ys d (sx ∙ sym sy))
+
+-- Pointwise minimum: what two signatures with one key reveal together.
+unfoldable pub meet : List ℕ → List ℕ → List ℕ
+meet [] ys = []
+meet (x ∷ xs) [] = []
+meet (x ∷ xs) (y ∷ ys) = std.Bool.cond (native.Bool.ltb x y) x y ∷ meet xs ys
+
+-- Why a key signs once: two signatures on positions [0, 2] and [2, 0], both summing to 2,
+-- together reveal [0, 0], from which walking forward reaches [1, 1], which also sums to 2
+-- and is neither.
+pub two_signatures_forge :
+    (meet [ 0, 2 ] [ 2, 0 ] ≡ 0 ∷ 0 ∷ [])
+    × Dominates [ 0, 0 ] [ 1, 1 ]
+    × (sum [ 1, 1 ] ≡ sum [ 0, 2 ])
+    × (sum [ 1, 1 ] ≡ sum [ 2, 0 ])
+unfolding meet sum
+two_signatures_forge = (refl, (omega, (omega, tt)), refl, refl)

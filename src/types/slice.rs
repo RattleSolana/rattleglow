@@ -75,7 +75,8 @@ impl Slice {
             .expect("computing serialized size of parent should not fail")
             as usize;
         // parent + 8-byte `data` length prefix (wincode fixint) + data
-        let mut buf = Vec::with_capacity(parent_len + 8 + self.data.len());
+        let mut buf =
+            Vec::with_capacity(parent_len.saturating_add(8).saturating_add(self.data.len()));
         wincode::serialize_into(&mut buf, &self.parent)
             .expect("serializing slice parent should not fail");
         wincode::serialize_into(&mut buf, &self.data)
@@ -193,7 +194,10 @@ impl From<SlicePayload> for Vec<u8> {
 pub enum SlicePayloadError {
     /// The serialized payload is larger than a slice is allowed to hold.
     #[error("payload of {len} bytes exceeds the {MAX_DATA_PER_SLICE} byte slice limit")]
-    TooLarge { len: usize },
+    TooLarge {
+        /// Length of the serialized payload, in bytes.
+        len: usize,
+    },
     /// The bytes did not decode into a valid [`SlicePayload`].
     #[error("malformed slice payload")]
     BadEncoding,
@@ -234,7 +238,7 @@ pub(crate) fn create_slice_payload_with_invalid_txs(
     let data_len_bytes = 8;
 
     let size = desired_size
-        .checked_sub(parent_bytes + data_len_bytes)
+        .checked_sub(parent_bytes.saturating_add(data_len_bytes))
         .expect("desired size should be large enough to hold the payload header");
     let mut data = vec![0; size];
     let mut rng = rand::rng();

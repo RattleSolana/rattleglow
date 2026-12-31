@@ -1,0 +1,15 @@
+# Copyright (c) Rattleglow contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""The Rattle copy of Votor's decision core (docs/phase3.md)."""
+
+module(name = "rattleglow_votor")
+
+bazel_dep(name = "rattle")
+
+# A Rattle checkout at the commit in the Justfile's `rattle_rev`, with its compiler in
+# build/rattle. `just rattle` sets up the link.
+local_path_override(
+    module_name = "rattle",
+    path = "../../.rattle/rattle",
+)

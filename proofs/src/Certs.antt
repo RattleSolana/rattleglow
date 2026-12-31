@@ -1,0 +1,139 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemma 66 of the white paper (v1.2, §5.5): if a correct node records a weak cert, correct
+-- validators holding the stake of Table 9 cast the votes. And: a strong cert at a correct node
+-- comes with the weak cert, and two certs that no correct validator votes for together never
+-- both exist.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_right
+from quantumglow.Stake use
+    In, Validator, byzantine, exclusive_le, signer_of_positive, signers_le_correct_and_byzantine,
+    stake_of, total
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+-- `a && b` is true only if both are.
+and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left true b e = refl
+and_left false b e = e
+
+and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_right true b e = e
+and_right false b e = absurd (std.Bool.false≢true e)
+
+mod _ {S : Type 0} where
+  -- The cert's votes, as a test on validators.
+  abbrev pub signers : S → Validator S → Bool
+  signers s v = v.signed s
+
+  -- Assumption 1 of the white paper: byzantine validators hold less than 20% of stake.
+  abbrev pub Assumption1 : List (Validator S) → Type 0
+  Assumption1 vs = 100 * byzantine vs < 20 * total vs
+
+  -- The votes for `s` meet the threshold of `θ` percent of stake.
+  abbrev pub Votes : ℕ → S → List (Validator S) → Type 0
+  Votes θ s vs = θ * total vs ≤ 100 * stake_of (signers s) vs
+
+  -- Lemma 21, and case i of Lemma 66: if votes of `θ`% of stake exist, correct validators
+  -- holding more than `θ - 20`% cast them.
+  pub correct_voters : (θ : ℕ) (s : S) (vs : List (Validator S))
+      → Assumption1 vs
+      → Votes θ s vs
+      → θ * total vs < 100 * stake_of (λ v. v.signed s && v.correct) vs + 20 * total vs
+  correct_voters θ s vs a h = omega (signers_le_correct_and_byzantine (signers s) vs)
+
+  -- An execution, as far as Lemma 66 needs it, for one cert: its vote `vote`, its approval
+  -- `approval` and its threshold `θ` (Table 6).
+  pub record Execution (vs : List (Validator S)) : Type 0 where
+    pub θ : ℕ
+    pub vote : S
+    pub approval : S
+    -- The time at which a node recorded the weak cert, if it did.
+    pub recorded : Validator S → Option ℕ
+    -- `approved_before v t u`: node `v` received `u`'s approval before time `t`.
+    pub approved_before : Validator S → ℕ → Validator S → Bool
+    -- Definition 61: a correct node records the weak cert only if it has seen the votes, or
+    -- approvals of 20% of stake. As signatures can't be forged, what it has seen exists.
+    pub records_on : (v : Validator S) (t : ℕ)
+        → In v vs
+        → v.correct ≡ true
+        → recorded v ≡ some t
+        → Votes θ vote vs ⊎ (20 * total vs ≤ 100 * stake_of (approved_before v t) vs)
+    -- Definition 62, and that a message arrives after it is sent: a correct node approves
+    -- only once it has recorded the weak cert.
+    pub approves_after : (v : Validator S) (t : ℕ) (u : Validator S)
+        → In u vs
+        → u.correct ≡ true
+        → approved_before v t u ≡ true
+        → (t' : ℕ) × (recorded u ≡ some t') × (t' < t)
+
+  -- The induction of Lemma 66, case ii: on every correct node that recorded the weak cert
+  -- before time `n`, the votes exist. The first such node can't have gone by approvals alone,
+  -- since one of them is from a correct node that recorded it earlier.
+  pub votes_before : (vs : List (Validator S)) (e : Execution vs)
+      → Assumption1 vs
+      → (n : ℕ) (v : Validator S) (t : ℕ) → t < n
+      → In v vs
+      → v.correct ≡ true
+      → e.recorded v ≡ some t
+      → Votes e.θ e.vote vs
+  votes_before vs e a zero v t lt m c r = absurd omega
+  votes_before vs e a (suc n) v t lt m c r = elim (e.records_on v t m c r) [
+    | inl h ↦ h
+    | inr h ↦
+        let correct = signers_le_correct_and_byzantine (e.approved_before v t) vs in
+        let u = signer_of_positive (λ w. e.approved_before v t w && w.correct) vs omega in
+        let earlier = e.approves_after v t u.0 u.1 (and_right _ _ u.2) (and_left _ _ u.2) in
+        votes_before vs e a n u.0 earlier.0 omega u.1 (and_right _ _ u.2) earlier.1
+  ]
+
+  -- Lemma 66 for weak certs: if a correct node recorded the weak cert, correct validators
+  -- holding more than `θ - 20`% of stake cast its votes.
+  pub weak_cert_has_correct_voters : (vs : List (Validator S)) (e : Execution vs)
+      → Assumption1 vs
+      → (v : Validator S) (t : ℕ) → In v vs
+      → v.correct ≡ true
+      → e.recorded v ≡ some t
+      → e.θ * total vs < 100 * stake_of (λ w. w.signed e.vote && w.correct) vs + 20 * total vs
+  weak_cert_has_correct_voters vs e a v t m c r =
+      correct_voters e.θ e.vote vs a (votes_before vs e a (suc t) v t omega m c r)
+
+  -- Definitions 61 and 63: a strong cert takes approvals of 60% of stake, which meet the 20%
+  -- of Definition 61, so a node that records a strong cert has recorded the weak cert by then.
+  pub strong_cert_has_weak : (vs : List (Validator S)) (e : Execution vs) (v : Validator S) (t : ℕ)
+      -- Definition 61: the weak cert is recorded once approvals of 20% of stake are seen.
+      → (20 * total vs ≤ 100 * stake_of (e.approved_before v t) vs
+          → (t' : ℕ) × (e.recorded v ≡ some t') × (t' ≤ t))
+      -- Definition 63: the strong cert's approvals.
+      → 60 * total vs ≤ 100 * stake_of (e.approved_before v t) vs
+      → (t' : ℕ) × (e.recorded v ≡ some t') × (t' ≤ t)
+  strong_cert_has_weak vs e v t records strong = records omega
+
+  -- Lemma 24 and Lemma 26 of Alpenglow, as Theorem 3 carries them over to weak certs: two certs
+  -- of thresholds of at least 60% whose votes no correct validator casts both are never both
+  -- recorded by correct nodes. So a slot has at most one notarized block, and no slot is both
+  -- finalized and skipped.
+  pub no_conflicting_weak_certs : (vs : List (Validator S)) (e₁ e₂ : Execution vs)
+      → Assumption1 vs
+      → 60 ≤ e₁.θ
+      → 60 ≤ e₂.θ
+      → ((u : Validator S)
+          → In u vs
+          → u.correct ≡ true
+          → (u.signed e₁.vote && u.signed e₂.vote) ≡ false)
+      → (v₁ : Validator S) (t₁ : ℕ) → In v₁ vs
+      → v₁.correct ≡ true
+      → e₁.recorded v₁ ≡ some t₁
+      → (v₂ : Validator S) (t₂ : ℕ) → In v₂ vs
+      → v₂.correct ≡ true
+      → e₂.recorded v₂ ≡ some t₂
+      → ⊥
+  no_conflicting_weak_certs vs e₁ e₂ a θ₁ θ₂ exclusive v₁ t₁ m₁ c₁ r₁ v₂ t₂ m₂ c₂ r₂ = absurd (
+      omega (votes_before vs e₁ a (suc t₁) v₁ t₁ omega m₁ c₁ r₁,
+        votes_before vs e₂ a (suc t₂) v₂ t₂ omega m₂ c₂ r₂,
+        exclusive_le (signers e₁.vote) (signers e₂.vote) vs exclusive,
+        mul-le-mul_right (total vs) θ₁, mul-le-mul_right (total vs) θ₂))

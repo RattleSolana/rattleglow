@@ -1,0 +1,6 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From votor histories to `Run`: a validator whose votes are those of the Rattle votor meets
+-- the votor fields of `quantumglow.Safety.Run`.
+pub mod Bridge

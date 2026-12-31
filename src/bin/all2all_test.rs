@@ -1,6 +1,15 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Measures all-to-all message latency across a fixed set of machines over UDP.
+//!
+//! The machine addresses are hard-coded below; edit them before running.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "local tool working on its own inputs"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

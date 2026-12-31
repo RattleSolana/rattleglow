@@ -45,25 +45,29 @@ impl Slot {
     /// Returns a double-ended iterator that yields all the slots in the window `self` is in.
     pub fn slots_in_window(self) -> impl DoubleEndedIterator<Item = Slot> {
         let start = self.first_slot_in_window();
-        (start.0..start.0 + SLOTS_PER_WINDOW).map(Self)
+        (start.0..=start.0.saturating_add(SLOTS_PER_WINDOW - 1)).map(Self)
     }
 
     /// Returns an infinite iterator that yields all the slots after `self`.
     pub fn future_slots(&self) -> impl Iterator<Item = Self> {
-        (self.0 + 1..).map(Self)
+        (self.0.saturating_add(1)..).map(Self)
     }
 
     /// Returns the first slot in the window this slot belongs to.
     pub const fn first_slot_in_window(&self) -> Slot {
+        // NOTE: Cannot overflow, as it rounds `self.0` down.
         let window = self.0 / SLOTS_PER_WINDOW;
-        Self(window * SLOTS_PER_WINDOW)
+        Self(window.saturating_mul(SLOTS_PER_WINDOW))
     }
 
     /// Returns the last slow in the window this slot belongs to.
     pub const fn last_slot_in_window(&self) -> Slot {
-        let window = self.0 / SLOTS_PER_WINDOW;
-        let next_window = window + 1;
-        Self(next_window * SLOTS_PER_WINDOW - 1)
+        // NOTE: Saturating is exact, as the last window ends at `u64::MAX`.
+        Self(
+            self.first_slot_in_window()
+                .0
+                .saturating_add(SLOTS_PER_WINDOW - 1),
+        )
     }
 
     /// Returns true if `self` is the first slot in the window.
@@ -124,6 +128,18 @@ impl Display for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_window_does_not_overflow() {
+        // a peer can send any slot, so the largest one must not panic
+        let max = Slot::new(u64::MAX);
+        assert_eq!(max.last_slot_in_window(), max);
+        assert_eq!(max.first_slot_in_window(), Slot::new(u64::MAX - 3));
+        assert_eq!(max.slots_in_window().count(), 4);
+        assert_eq!(max.slots_in_window().last(), Some(max));
+        assert_eq!(Slot::new(4).last_slot_in_window(), Slot::new(7));
+        assert_eq!(Slot::new(4).slots_in_window().count(), 4);
+    }
 
     #[test]
     fn basic() {

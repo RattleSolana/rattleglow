@@ -1,0 +1,190 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemma 22 for one votor: in a valid history, each signed notarization or skip vote of a
+-- slot is the slot's first-round vote, the earliest one. This is the shape of `notar_signed`
+-- and `skip_signed` in `Run`, with `first_vote` as `first`.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from votor_logic.History use
+    History, Intent, Step, allowed, any, approve, cast, final, first_round_is, notar,
+    notar_fallback, notar_is, received, signed_is, skip, skip_fallback, skip_is, valid
+
+-- A first-round vote, as `Vote` in `quantumglow.Safety`, with blocks given by their hashes.
+pub data Vote : Type 0 where
+  abstains : Vote
+  skips : Vote
+  notarizes : ℕ → Vote
+
+-- The first-round vote in slot `s` that an intent is, if any.
+unfoldable pub intent_vote : ℕ → Intent → Vote
+intent_vote s (notar s' b) = cond (eqb s s') (notarizes b) abstains
+intent_vote s (skip s') = cond (eqb s s') skips abstains
+intent_vote s _ = abstains
+
+-- The first-round vote in slot `s` that one step casts, if any.
+unfoldable pub step_vote : ℕ → Step → Vote
+step_vote s (received e) = abstains
+step_vote s (cast i signed) = cond signed (intent_vote s i) abstains
+
+-- The earlier vote, unless it abstains.
+unfoldable pub prefer : Vote → Vote → Vote
+prefer abstains w = w
+prefer skips w = skips
+prefer (notarizes b) w = notarizes b
+
+-- The first-round vote of slot `s`: the earliest signed notarization or skip vote of `s`.
+unfoldable pub first_vote : History → ℕ → Vote
+first_vote [] s = abstains
+first_vote (x ∷ h) s = prefer (first_vote h s) (step_vote s x)
+
+-- Both sides of a false `||` are false.
+pub or_false : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or_false true b e = absurd (true≢false e)
+or_false false b e = (refl, e)
+
+-- A step that casts no first-round vote in `s` gives none.
+step_vote_none :
+    (s : ℕ) (x : Step) → signed_is (first_round_is s) x ≡ false → step_vote s x ≡ abstains
+unfolding step_vote intent_vote signed_is first_round_is
+step_vote_none s (received ev) e = refl
+step_vote_none s (cast i false) e = refl
+step_vote_none s (cast (notar s' b) true) e = rw e refl
+step_vote_none s (cast (skip s') true) e = rw e refl
+step_vote_none s (cast (final s') true) e = refl
+step_vote_none s (cast (notar_fallback s' b) true) e = refl
+step_vote_none s (cast (skip_fallback s') true) e = refl
+step_vote_none s (cast (approve s') true) e = refl
+
+-- Without a first-round vote in `s`, the history abstains in `s`.
+pub abstains_of_none :
+    (h : History) (s : ℕ) → any (signed_is (first_round_is s)) h ≡ false → first_vote h s ≡ abstains
+unfolding first_vote any prefer
+abstains_of_none [] s e = refl
+abstains_of_none (x ∷ h) s e =
+    let p = or_false (signed_is (first_round_is s) x) (any (signed_is (first_round_is s)) h) e in
+    rw (abstains_of_none h s p.1, step_vote_none s x p.0) refl
+
+-- Both sides of a true `&&` are true.
+pub and_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true true b e = (refl, e)
+and_true false b e = absurd (false≢true e)
+
+-- The left side of a true `||` is true if the right one is false.
+pub or_true_left : (a b : Bool) → (a || b) ≡ true → b ≡ false → a ≡ true
+or_true_left true b e f = refl
+or_true_left false b e f = absurd (false≢true (sym f ∙ e))
+
+-- What `not` says is false is false.
+pub not_true : (a : Bool) → not a ≡ true → a ≡ false
+not_true true e = absurd (false≢true e)
+not_true false e = refl
+
+-- The rest of a valid history is valid.
+pub valid_rest : (x : Step) (h : History) → valid (x ∷ h) ≡ true → valid h ≡ true
+unfolding valid
+valid_rest (received e) h v = v
+valid_rest (cast i false) h v = v
+valid_rest (cast i true) h v = (and_true (allowed h i) (valid h) v).1
+
+-- A valid history allowed the signed vote it ends with.
+pub allowed_head : (i : Intent) (h : History) → valid (cast i true ∷ h) ≡ true → allowed h i ≡ true
+unfolding valid
+allowed_head i h v = (and_true (allowed h i) (valid h) v).0
+
+-- A signed first-round vote of a valid history has no earlier one in its slot.
+pub none_before : (i : Intent) (h : History) (s : ℕ)
+    → first_round_is s i ≡ true
+    → valid (cast i true ∷ h) ≡ true
+    → any (signed_is (first_round_is s)) h ≡ false
+unfolding first_round_is allowed
+none_before (notar s' b) h s e v =
+    rw ((eqb-eq-true_iff s s').0 e) (not_true _ (and_true _ _ (allowed_head (notar s' b) h v)).0)
+none_before (skip s') h s e v =
+    rw ((eqb-eq-true_iff s s').0 e) (not_true _ (allowed_head (skip s') h v))
+none_before (final s') h s e v = absurd (false≢true e)
+none_before (notar_fallback s' b) h s e v = absurd (false≢true e)
+none_before (skip_fallback s') h s e v = absurd (false≢true e)
+none_before (approve s') h s e v = absurd (false≢true e)
+
+-- A valid history whose newest step is a signed notarization of `b` in `s` has it as the
+-- first-round vote of `s`.
+notar_head : (x : Step) (h : History) (s b : ℕ)
+    → signed_is (notar_is s b) x ≡ true
+    → valid (x ∷ h) ≡ true
+    → first_vote (x ∷ h) s ≡ notarizes b
+unfolding first_vote prefer step_vote intent_vote signed_is notar_is first_round_is
+notar_head (received ev) h s b e v = absurd (false≢true e)
+notar_head (cast i false) h s b e v = absurd (false≢true e)
+notar_head (cast (notar s' b') true) h s b e v =
+    let q = and_true (eqb s s') (eqb b b') e in
+    rw (abstains_of_none h s (none_before (notar s' b') h s q.0 v), q.0,
+        (eqb-eq-true_iff b b').0 q.1)
+      refl
+notar_head (cast (skip s') true) h s b e v = absurd (false≢true e)
+notar_head (cast (final s') true) h s b e v = absurd (false≢true e)
+notar_head (cast (notar_fallback s' b') true) h s b e v = absurd (false≢true e)
+notar_head (cast (skip_fallback s') true) h s b e v = absurd (false≢true e)
+notar_head (cast (approve s') true) h s b e v = absurd (false≢true e)
+
+-- The step of `notar_first`, split on whether the rest of the history has the vote.
+notar_split : (x : Step) (h : History) (s b : ℕ) (c : Bool)
+    → any (signed_is (notar_is s b)) h ≡ c
+    → (any (signed_is (notar_is s b)) h ≡ true → first_vote h s ≡ notarizes b)
+    → valid (x ∷ h) ≡ true
+    → (signed_is (notar_is s b) x || any (signed_is (notar_is s b)) h) ≡ true
+    → first_vote (x ∷ h) s ≡ notarizes b
+unfolding first_vote prefer
+notar_split x h s b true c ih v e = rw (ih c) refl
+notar_split x h s b false c ih v e = notar_head x h s b (or_true_left _ _ e c) v
+
+-- Lemma 22, `notar_signed`: in a valid history, a signed notarization of block `b` in slot
+-- `s` is the first-round vote of `s`.
+pub notar_first : (h : History) (s b : ℕ)
+    → valid h ≡ true
+    → any (signed_is (notar_is s b)) h ≡ true
+    → first_vote h s ≡ notarizes b
+unfolding first_vote any prefer
+notar_first [] s b v e = absurd (false≢true e)
+notar_first (x ∷ h) s b v e = notar_split x h s b _ refl (notar_first h s b (valid_rest x h v)) v e
+
+-- A valid history whose newest step is a signed skip vote in `s` has it as the first-round
+-- vote of `s`.
+skip_head : (x : Step) (h : History) (s : ℕ)
+    → signed_is (skip_is s) x ≡ true
+    → valid (x ∷ h) ≡ true
+    → first_vote (x ∷ h) s ≡ skips
+unfolding first_vote prefer step_vote intent_vote signed_is skip_is first_round_is
+skip_head (received ev) h s e v = absurd (false≢true e)
+skip_head (cast i false) h s e v = absurd (false≢true e)
+skip_head (cast (skip s') true) h s e v =
+    rw (abstains_of_none h s (none_before (skip s') h s e v), e) refl
+skip_head (cast (notar s' b') true) h s e v = absurd (false≢true e)
+skip_head (cast (final s') true) h s e v = absurd (false≢true e)
+skip_head (cast (notar_fallback s' b') true) h s e v = absurd (false≢true e)
+skip_head (cast (skip_fallback s') true) h s e v = absurd (false≢true e)
+skip_head (cast (approve s') true) h s e v = absurd (false≢true e)
+
+-- The step of `skip_first`, split on whether the rest of the history has the vote.
+skip_split : (x : Step) (h : History) (s : ℕ) (c : Bool)
+    → any (signed_is (skip_is s)) h ≡ c
+    → (any (signed_is (skip_is s)) h ≡ true → first_vote h s ≡ skips)
+    → valid (x ∷ h) ≡ true
+    → (signed_is (skip_is s) x || any (signed_is (skip_is s)) h) ≡ true
+    → first_vote (x ∷ h) s ≡ skips
+unfolding first_vote prefer
+skip_split x h s true c ih v e = rw (ih c) refl
+skip_split x h s false c ih v e = skip_head x h s (or_true_left _ _ e c) v
+
+-- Lemma 22, `skip_signed`: in a valid history, a signed skip vote in slot `s` is the
+-- first-round vote of `s`.
+pub skip_first : (h : History) (s : ℕ)
+    → valid h ≡ true
+    → any (signed_is (skip_is s)) h ≡ true
+    → first_vote h s ≡ skips
+unfolding first_vote any prefer
+skip_first [] s v e = absurd (false≢true e)
+skip_first (x ∷ h) s v e = skip_split x h s _ refl (skip_first h s (valid_rest x h v)) v e

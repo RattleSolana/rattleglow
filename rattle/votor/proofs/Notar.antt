@@ -1,0 +1,217 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `try_notar`: a notarization vote only for a block that arrived, in a slot that hasn't voted,
+-- with a parent that `parent_ok` allows.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Notar ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.std.specs.Collections.BTree use entries, is_some, lookup
+from Rattle.votor.contracts use BlockId-Value, BlockInfo-Value
+from Rattle.votor.crate.needs use
+    impl-VotorCore-try_notar-cast-requires-goal, impl-VotorCore-try_notar-returns-then-not-cast-goal,
+    impl-VotorCore-try_notar-returns-clause-grows-goal,
+    impl-VotorCore-try_notar-returns-then-not-cast-clause-grows-goal,
+    impl-VotorCore-try_notar-try_final-requires-clause-inv-goal
+from Rattle.votor.crate.proofs.Options use opt_eq_some
+from Rattle.votor.crate.proofs.Ready use query, ready_of_has
+from RattleGenerated.Prelude use ◌∷◌
+from Rattle.votor.crate.proofs.Steps use found, step_slot
+from Rattle.votor.specs use BlockArrived, Inv, Kept, at, opt, slot_view, unexcused, view, view_at
+from Rattle.votor.types use SlotState, VotorCore
+from std.Bool use false, true, true≢false
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use std.Option as so
+from votor_logic.History use History, allowed, cast, notar, parent_ok, window
+from votor_logic.State use
+    allowed_notar, any_cons, first_slot_of, inv_at, inv_misses, inv_some, later_slot_of, misses_other,
+    misses_unsigned, next_notar, parent_ok_first, parent_ok_later, valid_cast
+
+-- The vote is allowed once the parent is.
+notar_allowed : (c : VotorCore) (h : History) (s : ℕ) (info : BlockInfo-Value)
+    → Inv c h unexcused
+    → Kept c s
+    → (at c s).voted ≡ false
+    → BlockArrived h s info
+    → parent_ok h s info.parent.slot info.parent.hash ≡ true
+    → allowed h (notar s info.hash) ≡ true
+notar_allowed c h s info i k v arrived parent =
+    allowed_notar h unexcused s info.hash info.parent.slot info.parent.hash (at c s)
+      (inv_at (view c) h unexcused s i k) v arrived parent
+
+-- In the first slot of a window: a parent that the slot has as ready.
+parent_first {𝓁} : (c : VotorCore) (h : History) (s : ℕ) (p : BlockId-Value) (st : SlotState)
+    → Inv c h unexcused
+    → 0 < s
+    → s ≡ (s / window) * window
+    → lookup (nat_cmp s) (entries c.slots) ≡ so.some st
+    → is_some (lookup (query {𝓁} p) (entries st.parents_ready)) ≡ true
+    → parent_ok h s p.slot p.hash ≡ true
+parent_first c h s p st i pos first at has =
+    parent_ok_first h s p.slot p.hash (first_slot_of s first)
+      (by ((inv_some (view c) h unexcused s (slot_view st) i (ap view_at at)).parent_ready p.slot p.hash
+        (ready_of_has {𝓁} p (entries st.parents_ready) has)))
+  where
+    by : (votor_logic.History.any (votor_logic.History.received_is (votor_logic.History.parent_ready_is s p.slot p.hash)) h ≡ true) ⊎ (s ≡ 0)
+        → votor_logic.History.any (votor_logic.History.received_is (votor_logic.History.parent_ready_is s p.slot p.hash)) h ≡ true
+    by (inl r) = r
+    by (inr z) = absurd omega
+
+-- In a later slot: the slot before, whose vote was for the parent.
+parent_later : (c : VotorCore) (h : History) (s : ℕ) (p : BlockId-Value) (st : SlotState)
+    → Inv c h unexcused
+    → 0 < s
+    → (s ≡ (s / window) * window → ⊥)
+    → p.slot ≡ s - 1
+    → lookup (nat_cmp p.slot) (entries c.slots) ≡ so.some st
+    → opt st.voted_notar ≡ so.some p.hash
+    → parent_ok h s p.slot p.hash ≡ true
+parent_later c h s p st i pos later before at voted =
+    parent_ok_later h s p.slot p.hash (later_slot_of s later) omega
+      ((inv_some (view c) h unexcused p.slot (slot_view st) i (ap view_at at)).voted_for p.hash voted)
+
+pub impl-VotorCore-try_notar-cast-requires {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_notar-cast-requires-goal {𝓁}
+impl-VotorCore-try_notar-cast-requires generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let s = known.args.slot in
+    let info = known.args.block_info in
+    let v : (at c s).voted ≡ false = sym known.has_voted.ensures.value ∙ known.if-has_voted.is in
+    let parent : parent_ok h s info.parent.slot info.parent.hash ≡ true =
+      elim known.if-slot-first_slot_in_window.branch [
+        inl way ↦
+          elim way.match-get.branch [
+            inl w ↦
+              parent_first {𝓁} c h s info.parent w.in-Some.field-0.now known.requires.inv
+                known.requires.after_genesis
+                (way.if-slot-first_slot_in_window.is ∙ known.first_slot_in_window.ensures.value)
+                (found _ _ _ w.in-Some.is way.get.ensures.value)
+                (sym w.contains-valid_parent.ensures.value ∙ sym w.valid_parent-is ∙ way.if-not-valid_parent.is)
+          | inr w ↦ absurd (true≢false (sym way.if-not-valid_parent.is ∙ w.valid_parent-is))
+          ]
+      | inr way ↦
+          elim way.match-get-else-slot-first_slot_in_window.branch [
+            inl w ↦
+              parent_later c h s info.parent w.in-Some-get.field-0.now known.requires.inv
+                known.requires.after_genesis
+                (λ e. way.if-slot-first_slot_in_window.is (e ∙ sym known.first_slot_in_window.ensures.value))
+                way.if-slot-slot.is (found _ _ _ w.in-Some-get.is way.get-else-slot-first_slot_in_window.ensures.value)
+                (opt_eq_some {𝓁} _ _ (sym w.eq-voted_parent.ensures.value ∙ sym w.voted_parent-is ∙ way.if-not-voted_parent.is))
+          | inr w ↦ absurd (true≢false (sym way.if-not-voted_parent.is ∙ w.voted_parent-is))
+          ]
+      ] in
+    notar_allowed c h s info known.requires.inv known.requires.kept v known.requires.arrived parent
+
+pub impl-VotorCore-try_notar-returns-then-not-cast {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_notar-returns-then-not-cast-goal {𝓁}
+impl-VotorCore-try_notar-returns-then-not-cast generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let s = known.args.slot in
+    let info = known.args.block_info in
+    let v : (at c s).voted ≡ false = sym known.has_voted.ensures.value ∙ known.if-has_voted.is in
+    let parent : parent_ok h s info.parent.slot info.parent.hash ≡ true =
+      elim known.if-slot-first_slot_in_window.branch [
+        inl way ↦
+          elim way.match-get.branch [
+            inl w ↦
+              parent_first {𝓁} c h s info.parent w.in-Some.field-0.now known.requires.inv
+                known.requires.after_genesis
+                (way.if-slot-first_slot_in_window.is ∙ known.first_slot_in_window.ensures.value)
+                (found _ _ _ w.in-Some.is way.get.ensures.value)
+                (sym w.contains-valid_parent.ensures.value ∙ sym w.valid_parent-is ∙ way.if-not-valid_parent.is)
+          | inr w ↦ absurd (true≢false (sym way.if-not-valid_parent.is ∙ w.valid_parent-is))
+          ]
+      | inr way ↦
+          elim way.match-get-else-slot-first_slot_in_window.branch [
+            inl w ↦
+              parent_later c h s info.parent w.in-Some-get.field-0.now known.requires.inv
+                known.requires.after_genesis
+                (λ e. way.if-slot-first_slot_in_window.is (e ∙ sym known.first_slot_in_window.ensures.value))
+                way.if-slot-slot.is (found _ _ _ w.in-Some-get.is way.get-else-slot-first_slot_in_window.ensures.value)
+                (opt_eq_some {𝓁} _ _ (sym w.eq-voted_parent.ensures.value ∙ sym w.voted_parent-is ∙ way.if-not-voted_parent.is))
+          | inr w ↦ absurd (true≢false (sym way.if-not-voted_parent.is ∙ w.voted_parent-is))
+          ]
+      ] in
+    let allowed_now : allowed h (notar s info.hash) ≡ true =
+      notar_allowed c h s info known.requires.inv known.requires.kept v known.requires.arrived parent in
+    let history : generics.F-Effects.history known.args.fx.new ≡ cast (notar s info.hash) false ∷ h =
+      ap generics.F-Effects.history known.end-fx ∙ known.cast.ensures.value
+        ∙ ap (λ r. cast (notar s info.hash) r ∷ h) known.if-not-cast.is in
+    rw (known.end-self, history)
+      (inv_misses (view c) h (cast (notar s info.hash) false) unexcused known.requires.inv
+        (valid_cast h (notar s info.hash) false known.requires.inv.valid_history allowed_now)
+        (λ t. misses_unsigned (notar s info.hash) t))
+
+pub impl-VotorCore-try_notar-try_final-requires-clause-inv {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_notar-try_final-requires-clause-inv-goal {𝓁}
+impl-VotorCore-try_notar-try_final-requires-clause-inv generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let s = known.args.slot in
+    let info = known.args.block_info in
+    let v : (at c s).voted ≡ false = sym known.has_voted.ensures.value ∙ known.if-has_voted.is in
+    let parent : parent_ok h s info.parent.slot info.parent.hash ≡ true =
+      elim known.if-slot-first_slot_in_window.branch [
+        inl way ↦
+          elim way.match-get.branch [
+            inl w ↦
+              parent_first {𝓁} c h s info.parent w.in-Some.field-0.now known.requires.inv
+                known.requires.after_genesis
+                (way.if-slot-first_slot_in_window.is ∙ known.first_slot_in_window.ensures.value)
+                (found _ _ _ w.in-Some.is way.get.ensures.value)
+                (sym w.contains-valid_parent.ensures.value ∙ sym w.valid_parent-is ∙ way.if-not-valid_parent.is)
+          | inr w ↦ absurd (true≢false (sym way.if-not-valid_parent.is ∙ w.valid_parent-is))
+          ]
+      | inr way ↦
+          elim way.match-get-else-slot-first_slot_in_window.branch [
+            inl w ↦
+              parent_later c h s info.parent w.in-Some-get.field-0.now known.requires.inv
+                known.requires.after_genesis
+                (λ e. way.if-slot-first_slot_in_window.is (e ∙ sym known.first_slot_in_window.ensures.value))
+                way.if-slot-slot.is (found _ _ _ w.in-Some-get.is way.get-else-slot-first_slot_in_window.ensures.value)
+                (opt_eq_some {𝓁} _ _ (sym w.eq-voted_parent.ensures.value ∙ sym w.voted_parent-is ∙ way.if-not-voted_parent.is))
+          | inr w ↦ absurd (true≢false (sym way.if-not-voted_parent.is ∙ w.voted_parent-is))
+          ]
+      ] in
+    let allowed_now : allowed h (notar s info.hash) ≡ true =
+      notar_allowed c h s info known.requires.inv known.requires.kept v known.requires.arrived parent in
+    let history : generics.F-Effects.history known.borrow-cast.new ≡ cast (notar s info.hash) true ∷ h =
+      known.cast.ensures.value ∙ ap (λ r. cast (notar s info.hash) r ∷ h) known.if-not-cast.is in
+    rw history
+      (step_slot c known.borrow-state_mut.new h (cast (notar s info.hash) true) unexcused unexcused s
+        known.state_mut-state.result known.requires.inv
+        (valid_cast h (notar s info.hash) true known.requires.inv.valid_history allowed_now)
+        known.state_mut-state.ensures.value known.requires.kept
+        (λ t q. misses_other (notar s info.hash) true t q) (λ t q. refl)
+        (rw known.end-state (next_notar h unexcused s info.hash _ _ refl refl refl refl (λ ps pb. refl) refl refl)))
+
+pub impl-VotorCore-try_notar-returns-then-not-cast-clause-grows {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_notar-returns-then-not-cast-clause-grows-goal {𝓁}
+impl-VotorCore-try_notar-returns-then-not-cast-clause-grows generics known = λ p e.
+    rw (known.end-fx, known.cast.ensures.value)
+      (any_cons p (cast (notar known.args.slot known.args.block_info.hash) known.cast.result)
+        (generics.F-Effects.history known.args.fx.old) e)
+
+pub impl-VotorCore-try_notar-returns-clause-grows {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_notar-returns-clause-grows-goal {𝓁}
+impl-VotorCore-try_notar-returns-clause-grows generics known = λ p e.
+    known.try_final.ensures.grows p
+      (rw known.cast.ensures.value
+        (any_cons p (cast (notar known.args.slot known.args.block_info.hash) known.cast.result)
+          (generics.F-Effects.history known.args.fx.old) e))

@@ -18,11 +18,10 @@ all-features = true
 # (or `crate@version`) here, ideally with a reason.
 ignore = [
     # { id = "RUSTSEC-0000-0000", reason = "why this is acceptable" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; only reachable via plotters' font backend (simulations plots), and both plotters font backends need it — revisit once ab_glyph/plotters migrate to skrifa" },
 ]
 
 [licenses]
-# alpenglow itself ships as Apache-2.0. The allowlist below covers the
+# Rattleglow itself ships as Apache-2.0. The allowlist below covers the
 # permissive licenses found in the current dependency tree (review with
 # `cargo deny check licenses`). Add SPDX identifiers as the tree grows.
 allow = [

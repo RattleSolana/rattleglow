@@ -4,10 +4,19 @@ Guidance for Claude Code (claude.ai/code) when working in this repository.
 
 ## Project Overview
 
-Alpenglow is a research reference implementation of the Alpenglow consensus
-protocol — a high-performance, global Proof-of-Stake blockchain consensus system
-with erasure coding for data availability. Written in Rust for distributed systems
-research.
+Rattleglow is a research implementation of Quantumglow, the post-quantum variant of
+the Alpenglow consensus protocol (white paper v1.2, Section 5), forked from Anza's
+Alpenglow reference implementation. It replaces BLS certificates with Ax one-time
+signatures and approvals. The crate, binaries and log target are still named
+`alpenglow`.
+
+Project rules:
+- Never describe the project as "fully verified" or "production ready".
+- Every public statement about the project comes from `CLAIMS.md`.
+- Every place where the paper had to be interpreted is recorded in `DECISIONS.md`.
+- Progress is tracked in `PROGRESS.md`.
+- New files start with `// Copyright (c) Rattleglow contributors`; files from
+  upstream keep the Anza copyright line.
 
 ## Essential Commands
 
@@ -44,10 +53,19 @@ just clippy                  # cargo clippy --all-targets --all-features -- -D w
 just doc                     # cargo doc with -D warnings
 ```
 
+### Proofs (`proofs/`)
+```bash
+just proofs                  # antt fmt --check and antt check --no-cache; first run fetches Rattle and builds AnTT (~15 min)
+```
+AnTT files follow Rattle's `skills/antt/SKILL.md` (in the fetched checkout under `.antt/rattle`), start with the
+same Copyright and SPDX lines using `--` comments, and are formatted with `antt fmt`. A proof may not use an
+axiom or leave a hole, and `proofs/README.md` must list every hypothesis a theorem's model takes.
+
 ### Benchmarks & Simulations
 ```bash
 just bench                   # All micro-benchmarks (divan); CI never runs benches
-cargo bench --bench crypto   # Specific bench (crypto, disseminator, network, shredder)
+just sim-quantumglow         # Quantumglow vs Alpenglow latency comparison (needs ping data)
+cargo bench --bench crypto   # Specific bench (crypto, disseminator, network, pool, shredder)
 ./download_data.sh           # Required before latency simulations (ping dataset)
 ```
 
@@ -59,20 +77,22 @@ cargo bench --bench crypto   # Specific bench (crypto, disseminator, network, sh
 - **Validator** (`src/validator.rs`) — pairs an `Alpenglow` instance with an
   `ExecutionEngine` to form a full node.
 - **Blockstore** (`src/consensus/blockstore.rs`) — stores shreds, reconstructs blocks.
-- **Pool** (`src/consensus/pool.rs`) — tracks votes/certs, manages finalization.
+- **Pool** (`src/consensus/pool.rs`) — tracks votes, approvals and certs, manages finalization.
 - **Votor** (`src/consensus/votor.rs`) — per-slot voting state machine.
 
 ```
 Leader → Shredder → Disseminator → Network
                                       ↓
-Network → Repair (if needed) → Blockstore → Pool → Votor → All2All → Certificates
+Network → Repair (if needed) → Blockstore → Pool → Votor → All2All (votes + approvals)
 ```
 
 ### Networks
 Independent channels, each trait-abstracted (`All2All`, `Disseminator`,
 `Network<Send, Recv>`) with UDP / TCP / simulated impls:
-- **All2All** (`src/all2all/`) — broadcasts votes and certs to all validators.
-- **Disseminator** (`src/disseminator/`) — spreads block shreds (Rotor or Turbine).
+- **All2All** (`src/all2all/`) — broadcasts votes and approvals
+  (`ConsensusMessage::{Vote, Approval}`) to all validators.
+- **Disseminator** (`src/disseminator/`) — spreads block shreds and the leader's block
+  commitments (`DisseminatorMessage::{Shred, Commitment}`; Rotor or Turbine).
 - **Repair** (`src/repair.rs`) — point-to-point recovery of missing shreds. Each
   response carries a `DoubleMerkleProof`, so untrusted sources can't corrupt data.
   Requests: `LastSliceRoot`, `SliceRoot`, `Shred`; stake-weighted target sampling.
@@ -87,18 +107,25 @@ Each Slice → n data + (k−n) coding = k shreds
 - **Shredder** (`src/shredder.rs`) — encodes slices. Impls: `RegularShredder`,
   `CodingOnlyShredder` (DA-focused), `AontShredder`/`PetsShredder` (all-or-nothing).
 - **Double-Merkle** — block tree over slice roots, per-slice tree over shreds. A
-  `Shred` is one UDP packet with slice header, Merkle proof, and leader signature.
+  `Shred` is one UDP packet with slice header and Merkle proof, unsigned (Defs 51-52);
+  a slice is rebuilt from the shreds of its predominant root (`SliceKey`).
 
 ### Consensus Flow
 1. **Produce** (`block_producer.rs`) — leader shreds its block and sends via
    disseminator (`DELTA_BLOCK` 400ms, `DELTA_FIRST_SLICE` 10ms).
-2. **Reconstruct** — validators collect shreds; n-of-k reconstructs the block →
-   `VotorEvent::BlockReconstructed` (via `Blockstore::add_shred_from_disseminator`).
-   `Votor` then decides whether to vote based on parent availability.
+   After the last slice it signs a block commitment (its notarization vote) and
+   sends it through the Rotor relays (Definition 53).
+2. **Reconstruct** — validators collect shreds; n-of-k reconstructs the block. The
+   blockstore emits `BlockstoreEvent::Block` once γ relay positions delivered the
+   leader's commitment. `Votor` then decides whether to vote based on the parent.
 3. **Vote** (`votor.rs`) — per-slot state machine reacts to block/cert/timeout
-   events, emits `Vote`s (Notar/Confirm/Finalize) over `All2All`.
-4. **Certify** (`pool.rs`) — `Pool` aggregates votes; at 2/3+ stake forms a `Cert`
-   (BLS aggregate signature) that drives the next phase and tracks finalization.
+   events, emits Ax-signed `Vote`s (Notar, NotarFallback, Skip, SkipFallback, Final)
+   and `Approval`s over `All2All`.
+4. **Certify** (`pool.rs`) — `Pool` records certs locally, never sending them: weak
+   certs from Alpenglow's vote thresholds (60%/80%) or approvals from 20% of stake,
+   strong certs from approvals from 60%. `ParentReady` needs strong certs
+   (Definitions 59–64). The pool also tracks finalization and builds finality
+   proofs (`finality_proof.rs`, Section 5.7).
 5. **Repair** (`repair.rs`) — see Networks above.
 
 ### Dissemination Protocols
@@ -109,8 +136,17 @@ Each Slice → n data + (k−n) coding = k shreds
   deterministic routing by node position.
 
 ### Cryptography (`src/crypto/`)
-- **Ed25519** (`signature.rs`) — block/shred signatures with batch verification.
-- **BLS12-381** (`aggsig.rs`, via `blst`) — aggregate signatures for compact certs.
+- **Ax** (`ax.rs`) — one-time keys for votes and approvals: 14 per validator and slot,
+  one per message a correct validator may sign. `AxSigner` refuses to reuse a key.
+- **Used-key log** (`ax/used_keys.rs`) — write-ahead log that makes used keys
+  survive restarts (D9).
+- **WOTS-TS** (`wots.rs`) — the one-time signature scheme under Ax (w = 32,
+  T = 781, 192-bit hashes).
+- **Ed25519** (`signature.rs`) — validator identity keys.
+- **Relay keys** (`relay.rs`) — pairwise HMAC keys, a hash of static X25519 over the
+  identity keys and two ML-KEM-768 secrets, whose ciphertexts `HopAuth::receive` exchanges
+  in handshakes; every `HopPacket` carries its sender and a tag (D11). Local clusters and
+  tests agree on all keys in memory with `RelayKeys::local_cluster`.
 - **Double-Merkle** (`merkle.rs`) — `MerkleRoot`/`MerkleTree`/`MerkleProof`; per-shred
   verification during repair. SHA-256 for hashing / content addressing.
 
@@ -124,7 +160,9 @@ placeholder impl lives in the same module.
 ### Simulations
 The `simulations` binary (`src/bin/simulations/`) runs discrete-event sims — latency
 (real ping data), bandwidth/throughput, and crash/Byzantine robustness — for Rotor,
-Alpenglow, Ryse, and Pyjama (one module each). Uses real validator distributions
+Alpenglow, Ryse, and Pyjama (one module each), and `quantumglow.rs`, which runs the
+happy-path latency of Quantumglow and Alpenglow in one model on the same sampled slots
+(`just sim-quantumglow`, or `--quantumglow`). Uses real validator distributions
 (Solana/Sui mainnet) and ping datasets (`data/pings-*.csv`). Configure via constants
 at the top of `src/bin/simulations/main.rs` (`RUN_*_TESTS`, `SAMPLING_STRATEGIES`,
 `SHRED_COMBINATIONS`, `MAX_BANDWIDTHS`).
@@ -147,22 +185,30 @@ The only bare aliases are `type BlockId = (Slot, BlockHash)` (`src/lib.rs`) and
 follow the same pattern rather than aliasing `u64`.
 
 ### Message Types
-Serialized via `wincode` (custom library): `ConsensusMessage` (votes and certs),
-`Shred`, `RepairRequest`/`RepairResponse`, `Transaction`.
+Serialized via `wincode` (custom library): `ConsensusMessage` (votes and approvals),
+`DisseminatorMessage` (shreds and block commitments), `RepairRequest`/`RepairResponse`,
+`Transaction`, `FinalityProof`.
 
 ### Timing Constants (`src/consensus.rs`)
 ```rust
 DELTA = 250ms              // Network synchrony bound
 DELTA_BLOCK = 400ms        // Leader block production time
 DELTA_FIRST_SLICE = 10ms   // First slice send deadline
-DELTA_TIMEOUT = 750ms      // Base voting timeout (3 * DELTA)
+DELTA_TIMEOUT = 1s         // Base voting timeout (4 * DELTA, Definition 65)
 DELTA_STANDSTILL = 10s     // Standstill detection timeout
 ```
 
 ## Testing Patterns
 
 - **Unit tests**: `#[cfg(test)] mod tests` at the bottom of each file.
-- **Integration tests**: `tests/` (`liveness.rs`, `smoke_tests.rs`).
+- **Integration tests**: `tests/` (`liveness.rs`, `adversarial.rs`, `smoke_tests.rs`).
+  `adversarial.rs` needs the `test-utils` feature, which provides `TestAdversary`.
+- **Proved rules**: `votor::tests::follows_proved_rules` drives the votor with random
+  events and checks every vote against the hypotheses of the safety proof
+  (`Run` in `proofs/src/Safety.antt`). Change both together.
+- **Adversarial simulation**: `pool::adversarial_tests` checks lemma-level invariants
+  over randomized byzantine executions; `just mutation-check` confirms it catches
+  planted threshold bugs.
 - **Slow/perf tests**: `#[ignore]` (run via `just test-smoke` / `just test-slow`).
 - **Sequential tests**: need `--jobs=1` (run via `just test-sequential`).
 - **Test cluster**: `create_test_nodes(count)` (`src/lib.rs`, helpers in
@@ -210,9 +256,12 @@ DELTA_STANDSTILL = 10s     // Standstill detection timeout
   ``[`Name`]`` — e.g. ``[`ValidatedVote`]``, ``[`All2All`]``,
   ``[`super::Pool::finalized_slot`]`` — not plain backticked text. This is enforced
   in spirit by `just doc` (rustdoc runs with `-D warnings`), so broken links fail CI.
+- **Every public item has a doc comment** (`missing_docs` warns, and CI denies
+  warnings), including struct fields, enum variants and trait methods.
 - **Fallible fns get an `# Errors` section** describing which error variant is
-  returned when; see `ValidatedVote::try_new`. Public getters that would be misused
-  if ignored are marked `#[must_use]`.
+  returned when; see `ValidatedVote::try_new` (`clippy::missing_errors_doc`).
+  Functions that panic on caller input get a `# Panics` section. Public getters that
+  would be misused if ignored are marked `#[must_use]`.
 - Every source file starts with the two-line copyright + SPDX header (checked by
   `just license`) and, for modules, a `//!` module doc comment.
 
@@ -224,6 +273,21 @@ DELTA_STANDSTILL = 10s     // Standstill detection timeout
   panic-avoidance guard), `// TODO:` (deferred work), `// HACK:` (known-ugly
   workaround). Plain explanatory comments need no tag.
 - Comments explain *why*, not *what* the code already says.
+
+#### Lints (`Cargo.toml`, `clippy.toml`)
+
+- **Agave's workspace lints are on**, and CI denies warnings: `arithmetic_side_effects`,
+  `default_trait_access`, `manual_let_else`, `uninlined_format_args` and
+  `used_underscore_binding` (as in `anza-xyz/agave`'s root `Cargo.toml`), plus
+  `missing_docs`, `missing_errors_doc` and this repo's panic-hygiene lints.
+- **Arithmetic**: use `checked_*` (with `expect` naming the invariant) or `saturating_*`
+  where saturating is exact. `Stake`'s operators are checked inside the type and
+  allowlisted in `clippy.toml`. Modules whose arithmetic only indexes fixed-size
+  structures (WOTS-TS, Merkle trees, UDP batching), or that never see peer input
+  (simulated network, execution placeholder, Turbine trees, sampling setup), carry a
+  module-level `#![expect(clippy::arithmetic_side_effects, reason = "...")]`, as do test
+  builds, binaries, benches and integration tests.
+- Use `#[expect(..., reason = "...")]`, never `#[allow]` (`clippy::allow_attributes`).
 
 #### Error handling
 
@@ -239,7 +303,7 @@ DELTA_STANDSTILL = 10s     // Standstill detection timeout
   type-level invariant, wrap the raw type in a `Validated*` newtype whose only
   constructor is a fallible `try_new(...) -> Result<Self, XxxValidationError>` that
   runs the checks. Downstream code takes the `Validated*` type and can assume it is
-  well-formed. Examples: `ValidatedVote`, `ValidatedCert`, `ValidatedShred`.
+  well-formed. Examples: `ValidatedVote`, `ValidatedApproval`, `ValidatedShred`.
 - **Panic policy**: Never panic on untrusted input (peer messages, network bytes,
   byzantine data) — reject it with a `Result` instead. `try_new`-style validators
   guard *before* any indexing/slicing that could panic on adversarial input (see
@@ -253,19 +317,24 @@ DELTA_STANDSTILL = 10s     // Standstill detection timeout
 - **`--release`**: always use it for realistic performance testing.
 - **Logging**: control levels via the `RUST_LOG` env var (`logforth` crate).
 - **Standstill recovery**: after `DELTA_STANDSTILL` with no progress, the
-  `standstill_loop` in `Alpenglow` calls `Pool::recover_from_standstill()` (repair
-  requests for missing blocks).
-- **Leader schedule**: `EpochInfo::leader(slot)` — deterministic, stake-weighted
-  random over slot + validator set (`src/consensus/epoch_info.rs`).
+  `standstill_loop` in `Alpenglow` calls `Pool::recover_from_standstill()`, which
+  makes votor rebroadcast the node's own votes and approvals from the slot after the
+  last finalized one (Section 5.7).
+- **Leader schedule**: `EpochInfo::leader(slot)` — round-robin by window of
+  4 slots over the validator set (`src/consensus/epoch_info.rs`).
 
 ### Adding a Dissemination Protocol
-Create a module in `src/disseminator/`, implement `Disseminator` (`send`, `forward`,
-`receive`) generic over `Network<Shred, Shred>` and `SamplingStrategy`, export from
+Create a module in `src/disseminator/`, taking `RelayKeys` and sending through `HopAuth`,
+implement `Disseminator` (`send`, `forward`,
+`receive`, and for block commitments `send_commitment`, `forward_commitment`,
+`commitment_positions`, `commitment_threshold`) generic over
+`Network<DisseminatorPacket, DisseminatorPacket>` and `SamplingStrategy`, export from
 `src/disseminator.rs`, wire into `create_test_nodes` (`lib.rs`) and add a sim variant
 in `src/bin/simulations/` as needed.
 
 ## References
 
-- [Alpenglow Whitepaper](https://drive.google.com/file/d/1y_7ddr8oNOknTQYHzXeeMD2ProQ0WjMs/view)
+- Alpenglow white paper v1.2 (July 29, 2026), Section 5 (Quantumglow); an earlier
+  version: [Alpenglow Whitepaper](https://drive.google.com/file/d/1y_7ddr8oNOknTQYHzXeeMD2ProQ0WjMs/view)
 - [Alpenglow Presentation](https://www.youtube.com/watch?v=x1sxtm-dvyE)
 - Related protocols: Kudzu, DispersedSimplex, Simplex, Banyan, Solana TowerBFT

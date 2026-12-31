@@ -1,6 +1,13 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Sends transactions to a validator at a target rate, for benchmarks.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "local tool working on its own inputs"
+)]
+
 use std::net::{SocketAddr, UdpSocket};
 use std::thread::sleep;
 use std::time::{Duration, Instant};

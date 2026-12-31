@@ -1,0 +1,1 @@
+{"name": "votor_logic", "mounts": {"std": "../../../.antt/rattle/antt/lib", "native": "../../../.antt/rattle/antt/lib/native"}, "native-extensions": ["nat"]}

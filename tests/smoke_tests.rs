@@ -12,9 +12,9 @@
 //!   a few seconds, and verify it makes progress. Run via `just test-smoke` or
 //!   `cargo nextest run --test smoke_tests --run-ignored=all`.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Write};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use assert_cmd::cargo_bin_cmd;
 
@@ -83,12 +83,34 @@ fn node_generate_config_files() {
         .assert()
         .success();
 
-    assert!(dir.path().join("node_0.toml").exists());
-    assert!(dir.path().join("node_1.toml").exists());
+    for file in [
+        "node_0.toml",
+        "node_1.toml",
+        "node_ax_roots.bin",
+        "node_0_ax_used_keys.log",
+        "node_1_ax_used_keys.log",
+    ] {
+        assert!(dir.path().join(file).exists(), "{file} is missing");
+    }
+
+    // generating again would overwrite a cluster's files, so it fails
+    cargo_bin_cmd!("node")
+        .arg("--generate-config-files")
+        .arg(&ip_file_path)
+        .arg("--config-name")
+        .arg(&config_prefix)
+        .arg("--ax-slots")
+        .arg("4")
+        .assert()
+        .failure();
 }
 
-/// Launches a 2-node local cluster and verifies it keeps running and finalizes
-/// at least one slot within 15 seconds.
+/// Launches a local cluster and verifies it finalizes a slot within 60 seconds and
+/// is still running then.
+///
+/// The cluster first generates its nodes' Ax keys, which takes a few seconds and longer
+/// on a loaded machine (the other launch tests run at the same time), so the test waits
+/// for the first finalized slot rather than for a fixed time.
 #[test]
 #[ignore = "slow launch test; runs via `just test-smoke`"]
 fn local_cluster_short() {
@@ -100,33 +122,45 @@ fn local_cluster_short() {
         .spawn()
         .expect("failed to spawn local_cluster");
 
-    // Read stderr in a background thread so the pipe buffer never fills up and
-    // blocks the child process while we wait.
+    // Read stderr in a background thread, line by line, so the pipe buffer never fills
+    // up and blocks the child process while we wait.
     let stderr_pipe = child.stderr.take().unwrap();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        let mut buf = String::new();
-        std::io::BufReader::new(stderr_pipe)
-            .read_to_string(&mut buf)
-            .unwrap();
-        buf
+        for line in std::io::BufReader::new(stderr_pipe).lines() {
+            // The receiver is gone once the test has seen enough; keep draining the pipe.
+            let _ = lines_tx.send(line.unwrap());
+        }
     });
 
-    // Give the cluster time to elect a leader and finalize a few slots.
-    std::thread::sleep(Duration::from_secs(15));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut stderr = String::new();
+    let mut finalized = false;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(line) = lines_rx.recv_timeout(left) else {
+            break;
+        };
+        stderr.push_str(&line);
+        stderr.push('\n');
+        if line.contains("finalized slot") {
+            finalized = true;
+            break;
+        }
+    }
 
     // Verify the process is still alive — a crash would show up here.
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "local_cluster exited unexpectedly before being killed"
-    );
-
+    let exited = child.try_wait().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
+    reader.join().unwrap();
 
-    let stderr = reader.join().unwrap();
     assert!(
-        stderr.contains("finalized slot"),
-        "expected at least one finalized slot in stderr output, got:\n{stderr}"
+        exited.is_none(),
+        "local_cluster exited unexpectedly before being killed:\n{stderr}"
+    );
+    assert!(
+        finalized,
+        "expected a finalized slot in stderr output within 60 seconds, got:\n{stderr}"
     );
 }
 

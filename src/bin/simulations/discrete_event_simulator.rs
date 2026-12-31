@@ -185,7 +185,6 @@ impl<P: Protocol> SimulationEngine<P> {
     }
 
     /// Consumes the engine and returns the accumulated timing stats by value.
-    #[cfg(test)]
     pub(crate) fn into_stats(self) -> TimingStats<P> {
         self.stats.into_inner()
     }

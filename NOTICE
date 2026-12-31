@@ -1,0 +1,14 @@
+Rattleglow
+Copyright (c) Rattleglow contributors
+
+This product is derived from the Alpenglow reference implementation
+(https://github.com/qkniep/alpenglow), Copyright (c) Anza Technology, Inc.,
+licensed under the Apache License, Version 2.0, starting at upstream commit
+6e8cf86104efc316e9e249cb17531d25e051859f.
+
+Files with the header "Copyright (c) Anza Technology, Inc." come from that
+commit; those that differ from it were modified by Rattleglow contributors,
+as the git history after that commit shows. Files with the header
+"Copyright (c) Rattleglow contributors" are new in Rattleglow.
+
+Rattleglow is not affiliated with or endorsed by Anza or the Solana Foundation.

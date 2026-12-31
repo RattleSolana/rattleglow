@@ -1,0 +1,192 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sums of the stakes of several tests, bounded by how many tests each validator passes.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from native.Nat use mul-add, mul-le-mul_right
+from quantumglow.Stake use In, Validator, byzantine, here, stake_of, there, total
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub bit : Bool → ℕ
+bit true = 1
+bit false = 0
+
+mod _ {S : Type 0} where
+  -- How many of the tests a validator passes.
+  unfoldable pub count : List (Validator S → Bool) → Validator S → ℕ
+  count [] v = 0
+  count (p ∷ ps) v = bit (p v) + count ps v
+
+  -- The stakes of the tests, added up.
+  unfoldable pub sum_tests : List (Validator S → Bool) → List (Validator S) → ℕ
+  sum_tests [] vs = 0
+  sum_tests (p ∷ ps) vs = stake_of p vs + sum_tests ps vs
+
+  -- One validator's part of `sum_tests`.
+  row : List (Validator S → Bool) → Validator S → ℕ
+  row [] v = 0
+  row (p ∷ ps) v = cond (p v) v.stake 0 + row ps v
+
+  cond_bit : (b : Bool) (s : ℕ) → cond b s 0 ≡ bit b * s
+  cond_bit true s = omega
+  cond_bit false s = omega
+
+  row_count : (ps : List (Validator S → Bool)) (v : Validator S) → row ps v ≡ count ps v * v.stake
+  unfolding row count
+  row_count [] v = omega
+  row_count (p ∷ ps) v = omega (cond_bit (p v) v.stake, row_count ps v)
+
+  sum_tests_nil : (ps : List (Validator S → Bool)) → sum_tests ps [] ≡ 0
+  unfolding sum_tests stake_of
+  sum_tests_nil [] = refl
+  sum_tests_nil (p ∷ ps) = omega (sum_tests_nil ps)
+
+  sum_tests_cons : (ps : List (Validator S → Bool)) (v : Validator S) (vs : List (Validator S))
+      → sum_tests ps (v ∷ vs) ≡ row ps v + sum_tests ps vs
+  unfolding sum_tests stake_of row
+  sum_tests_cons [] v vs = refl
+  sum_tests_cons (p ∷ ps) v vs = omega (sum_tests_cons ps v vs)
+
+  cond_scale : (b : Bool) (m s : ℕ) → cond b m 0 * s ≡ m * cond b s 0
+  cond_scale true m s = omega (mul_comm' m s)
+    where
+      mul_comm' : (x y : ℕ) → x * y ≡ y * x
+      mul_comm' x y = native.Nat.mul_comm x y
+  cond_scale false m s = omega
+
+  -- If each validator passes at most `m` of the tests, and none if it fails `q`, the tests'
+  -- stakes add up to at most `m` times the stake of those that pass `q`.
+  pub tests_le :
+      (ps : List (Validator S → Bool)) (q : Validator S → Bool) (m : ℕ) (vs : List (Validator S))
+      → ((v : Validator S) → In v vs → count ps v ≤ cond (q v) m 0)
+      → sum_tests ps vs ≤ m * stake_of q vs
+  unfolding stake_of
+  tests_le ps q m [] h = omega (sum_tests_nil ps)
+  tests_le ps q m (v ∷ vs) h = omega (sum_tests_cons ps v vs, row_count ps v,
+      mul-le-mul_right v.stake (h v here), cond_scale (q v) m v.stake,
+      mul-add m (cond (q v) v.stake 0) (stake_of q vs), tests_le ps q m vs λ w i. h w (there i))
+
+  -- `stake_of` grows with its test.
+  pub stake_of_mono : (p q : Validator S → Bool) (vs : List (Validator S))
+      → ((v : Validator S) → In v vs → p v ≡ true → q v ≡ true)
+      → stake_of p vs ≤ stake_of q vs
+  unfolding stake_of
+  stake_of_mono p q [] h = omega
+  stake_of_mono p q (v ∷ vs) h =
+      omega (one (p v) (q v) v.stake (h v here), stake_of_mono p q vs λ w i. h w (there i))
+    where
+      one : (a b : Bool) (s : ℕ) → (a ≡ true → b ≡ true) → cond a s 0 ≤ cond b s 0
+      one true true s f = omega
+      one true false s f = absurd (std.Bool.false≢true (f refl))
+      one false b s f = omega
+
+  -- A test's stake is that of its correct and its byzantine validators.
+  pub stake_of_split : (p : Validator S → Bool) (vs : List (Validator S))
+      → stake_of p vs
+        ≡ stake_of (λ v. p v && v.correct) vs + stake_of (λ v. p v && not v.correct) vs
+  unfolding stake_of
+  stake_of_split p [] = refl
+  stake_of_split p (v ∷ vs) = omega (one (p v) v.correct v.stake, stake_of_split p vs)
+    where
+      one : (a c : Bool) (s : ℕ) → cond a s 0 ≡ cond (a && c) s 0 + cond (a && not c) s 0
+      one true true s = omega
+      one true false s = omega
+      one false c s = omega
+
+  pub stake_of_true : (vs : List (Validator S)) → stake_of (λ v. true) vs ≡ total vs
+  unfolding stake_of total
+  stake_of_true [] = refl
+  stake_of_true (v ∷ vs) = omega (stake_of_true vs)
+
+  pub stake_of_byzantine :
+      (vs : List (Validator S)) → stake_of (λ v. not v.correct) vs ≡ byzantine vs
+  unfolding stake_of byzantine
+  stake_of_byzantine [] = refl
+  stake_of_byzantine (v ∷ vs) = omega (one v.correct v.stake, stake_of_byzantine vs)
+    where
+      one : (c : Bool) (s : ℕ) → cond (not c) s 0 ≡ cond c 0 s
+      one true s = refl
+      one false s = refl
+
+  pub correct_and_byzantine :
+      (vs : List (Validator S)) → stake_of (λ v. v.correct) vs + byzantine vs ≡ total vs
+  unfolding stake_of byzantine total
+  correct_and_byzantine [] = refl
+  correct_and_byzantine (v ∷ vs) = omega (one v.correct v.stake, correct_and_byzantine vs)
+    where
+      one : (c : Bool) (s : ℕ) → cond c s 0 + cond c 0 s ≡ s
+      one true s = omega
+      one false s = omega
+
+  pub le_cond : (c : Bool) (n m : ℕ) → m ≡ cond c n 0 → n ≤ 1 → m ≤ cond c 1 0
+  le_cond true n m e h = omega
+  le_cond false n m e h = omega
+
+  -- Each test, and also `r`.
+  unfoldable pub restrict :
+      (Validator S → Bool) → List (Validator S → Bool) → List (Validator S → Bool)
+  restrict r [] = []
+  restrict r (p ∷ ps) = (λ v. p v && r v) ∷ restrict r ps
+
+  pub count_restrict : (r : Validator S → Bool) (ps : List (Validator S → Bool)) (v : Validator S)
+      → count (restrict r ps) v ≡ cond (r v) (count ps v) 0
+  unfolding count restrict
+  count_restrict r [] v = one (r v)
+    where
+      one : (c : Bool) → ◌≡◌ {A = ℕ} 0 (cond c 0 0)
+      one true = refl
+      one false = refl
+  count_restrict r (p ∷ ps) v = omega (one (p v) (r v) (count ps v), count_restrict r ps v)
+    where
+      one : (a c : Bool) (n : ℕ) → bit (a && c) + cond c n 0 ≡ cond c (bit a + n) 0
+      one a true n = omega (and_true a)
+        where
+          and_true : (x : Bool) → bit (x && true) ≡ bit x
+          and_true true = refl
+          and_true false = refl
+      one a false n = omega (and_false a)
+        where
+          and_false : (x : Bool) → bit (x && false) ≡ 0
+          and_false true = refl
+          and_false false = refl
+
+  -- The tests' stakes are those of their correct and their byzantine validators.
+  pub sum_split : (ps : List (Validator S → Bool)) (vs : List (Validator S))
+      → sum_tests ps vs
+        ≡ sum_tests (restrict (λ v. v.correct) ps) vs
+          + sum_tests (restrict (λ v. not v.correct) ps) vs
+  unfolding sum_tests restrict
+  sum_split [] vs = refl
+  sum_split (p ∷ ps) vs = omega (stake_of_split p vs, sum_split ps vs)
+
+  -- If each validator passes at most one of the tests, their byzantine parts add up to at most
+  -- the byzantine stake.
+  pub byzantine_parts_le : (ps : List (Validator S → Bool)) (vs : List (Validator S))
+      → ((v : Validator S) → In v vs → count ps v ≤ 1)
+      → sum_tests (restrict (λ v. not v.correct) ps) vs ≤ byzantine vs
+  byzantine_parts_le ps vs h =
+      omega
+        (tests_le (restrict (λ v. not v.correct) ps) (λ v. not v.correct) 1 vs
+            λ v i.
+              le_cond (not v.correct) (count ps v) _ (count_restrict (λ w. not w.correct) ps v)
+                (h v i),
+          stake_of_byzantine vs)
+
+  -- The stake of a test is at most that of two tests that cover it.
+  pub stake_of_cover : (p q r : Validator S → Bool) (vs : List (Validator S))
+      → ((v : Validator S) → In v vs → p v ≡ true → (q v || r v) ≡ true)
+      → stake_of p vs ≤ stake_of q vs + stake_of r vs
+  unfolding stake_of
+  stake_of_cover p q r [] h = omega
+  stake_of_cover p q r (v ∷ vs) h =
+      omega (one (p v) (q v) (r v) v.stake (h v here), stake_of_cover p q r vs λ w i. h w (there i))
+    where
+      one : (a b c : Bool) (s : ℕ)
+          → (a ≡ true → (b || c) ≡ true)
+          → cond a s 0 ≤ cond b s 0 + cond c s 0
+      one true true c s f = omega
+      one true false true s f = omega
+      one true false false s f = absurd (std.Bool.false≢true (f refl))
+      one false b c s f = omega

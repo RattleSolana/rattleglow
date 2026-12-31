@@ -1,6 +1,13 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Token bucket that limits the bandwidth of simulated links.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "simulated network for tests and simulations"
+)]
+
 use tokio::time::{Duration, Instant, sleep};
 
 /// Token bucket for rate limiting.

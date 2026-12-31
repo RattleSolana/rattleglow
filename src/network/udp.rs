@@ -11,6 +11,14 @@
 //! (buffering the surplus for later calls).
 //! Other platforms fall back to one `sendto`/`recv` per packet.
 
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::arithmetic_side_effects,
+        reason = "counts bounded by the number of addresses in a batch"
+    )
+)]
+
 use std::collections::VecDeque;
 use std::io;
 use std::marker::PhantomData;

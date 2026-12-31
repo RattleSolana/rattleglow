@@ -1,0 +1,16 @@
+# Copyright (c) Rattleglow contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Reads a transcript's input and writes the Rattle votor's output, for the differential test
+# in src/consensus/votor/exhaustive.rs. It reads and prints, so only its safety is in scope.
+rattle_binary(
+    name = "replay",
+    logic = "//:rules",
+    proved = False,
+    deps = [
+        "//:votor",
+        "@rattle//library/std",
+    ],
+)

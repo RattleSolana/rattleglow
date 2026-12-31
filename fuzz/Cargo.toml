@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+rand = "0.10"
 wincode = "0.6"
 
 [dependencies.alpenglow]
@@ -61,6 +62,20 @@ bench = false
 [[bin]]
 name = "consensus_message_roundtrip"
 path = "fuzz_targets/consensus_message_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deserialize_disseminator_message"
+path = "fuzz_targets/deserialize_disseminator_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finality_proof_verify"
+path = "fuzz_targets/finality_proof_verify.rs"
 test = false
 doc = false
 bench = false

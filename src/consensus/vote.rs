@@ -14,9 +14,10 @@
 
 use wincode::{SchemaRead, SchemaWrite};
 
-use crate::crypto::aggsig::{PublicKey, SecretKey};
+use crate::crypto::ax::{
+    AxEpochKeys, AxEpochRoots, AxMessage, AxSignature, AxSigner, SlotKeysProof,
+};
 use crate::crypto::merkle::BlockHash;
-use crate::crypto::{IndividualSignature, Signable};
 use crate::{Slot, ValidatorIndex};
 
 /// Payload used internally for computing bytes to sign for a vote.
@@ -31,23 +32,31 @@ pub(crate) enum VotePayload {
     NotarFallback(Slot, BlockHash),
     /// A skip vote for a given slot.
     Skip(Slot),
-    /// A fast finalization vote for a given slot.
+    /// A skip-fallback vote for a given slot.
     SkipFallback(Slot),
     /// A finalization vote for a given slot.
     Final(Slot),
 }
 
-impl Signable for VotePayload {
-    fn bytes_to_sign(&self) -> Vec<u8> {
-        crate::serialize(self)
+impl VotePayload {
+    /// Returns the message an Ax signature of this vote signs.
+    ///
+    /// The slot and the signer are not part of it, as they select the one-time key.
+    const fn ax_message(&self) -> AxMessage {
+        match self {
+            Self::Notar(_, hash) => AxMessage::NotarVote(hash.to_bytes()),
+            Self::NotarFallback(_, hash) => AxMessage::NotarFallbackVote(hash.to_bytes()),
+            Self::Skip(_) => AxMessage::SkipVote,
+            Self::SkipFallback(_) => AxMessage::SkipFallbackVote,
+            Self::Final(_) => AxMessage::FinalVote,
+        }
     }
 }
 
 /// Trait for signed typed votes, providing access to signature and signer.
 ///
-/// Implemented by all concrete vote structs to enable generic certificate aggregation.
+/// Implemented by all concrete vote structs, so that certs can be built from any of them.
 pub(crate) trait SignedVote {
-    fn sig(&self) -> &IndividualSignature;
     fn signer(&self) -> ValidatorIndex;
 }
 
@@ -55,27 +64,34 @@ pub(crate) trait SignedVote {
 ///
 /// This vote is cast immediately after obtaining a valid block.
 /// With synchronous execution, this is only after successful execution.
-#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct NotarVote {
     slot: Slot,
     block_hash: BlockHash,
-    sig: IndividualSignature,
+    sig: AxSignature,
     signer: ValidatorIndex,
 }
 
 impl NotarVote {
     /// Creates a new notarization vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new(slot: Slot, block_hash: BlockHash, sk: &SecretKey, signer: ValidatorIndex) -> Self {
+    pub fn new(
+        slot: Slot,
+        block_hash: BlockHash,
+        sk: &AxSigner,
+        signer: ValidatorIndex,
+    ) -> Option<Self> {
         let payload = VotePayload::Notar(slot, block_hash.clone());
-        let sig = sk.sign(&payload);
-        Self {
+        let sig = sk.sign(slot, payload.ax_message())?;
+        Some(Self {
             slot,
             block_hash,
             sig,
             signer,
-        }
+        })
     }
 
     /// Returns the slot this vote is for.
@@ -90,10 +106,29 @@ impl NotarVote {
         &self.block_hash
     }
 
-    /// Checks whether this vote's signature is valid under the given public key.
+    /// Checks whether this vote carries its signer's Ax signature, under the given keys.
     #[must_use]
-    pub fn check_sig(&self, pk: &PublicKey) -> bool {
-        self.sig.verify(&self.payload(), pk)
+    pub fn check_sig(&self, keys: &AxEpochKeys) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify(keys, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Checks whether this vote carries its signer's Ax signature, with the signer's
+    /// public keys proven against the on-chain `roots`, see [`AxSignature::verify_with_proof`].
+    #[must_use]
+    pub fn check_sig_with_proof(&self, roots: &AxEpochRoots, proof: &SlotKeysProof) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify_with_proof(roots, proof, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Returns the signer of this vote.
+    #[must_use]
+    pub const fn signer(&self) -> ValidatorIndex {
+        self.signer
     }
 
     /// Returns the payload whose bytes this vote signs.
@@ -102,11 +137,30 @@ impl NotarVote {
     }
 }
 
-impl SignedVote for NotarVote {
-    fn sig(&self) -> &IndividualSignature {
+#[cfg(test)]
+impl NotarVote {
+    /// Returns the signature, for tests that move it onto other messages.
+    pub(crate) const fn sig_for_test(&self) -> &AxSignature {
         &self.sig
     }
 
+    /// Assembles a vote from arbitrary parts, as a malicious peer could send it.
+    pub(crate) const fn from_parts_for_test(
+        slot: Slot,
+        block_hash: BlockHash,
+        sig: AxSignature,
+        signer: ValidatorIndex,
+    ) -> Self {
+        Self {
+            slot,
+            block_hash,
+            sig,
+            signer,
+        }
+    }
+}
+
+impl SignedVote for NotarVote {
     fn signer(&self) -> ValidatorIndex {
         self.signer
     }
@@ -121,27 +175,34 @@ impl SignedVote for NotarVote {
 /// Requires the validator to see:
 /// - 40% notar votes for the block, OR
 /// - 60% skip votes + notar votes for the block, 20% of which are notar votes.
-#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct NotarFallbackVote {
     slot: Slot,
     block_hash: BlockHash,
-    sig: IndividualSignature,
+    sig: AxSignature,
     signer: ValidatorIndex,
 }
 
 impl NotarFallbackVote {
     /// Creates a new notar-fallback vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new(slot: Slot, block_hash: BlockHash, sk: &SecretKey, signer: ValidatorIndex) -> Self {
+    pub fn new(
+        slot: Slot,
+        block_hash: BlockHash,
+        sk: &AxSigner,
+        signer: ValidatorIndex,
+    ) -> Option<Self> {
         let payload = VotePayload::NotarFallback(slot, block_hash.clone());
-        let sig = sk.sign(&payload);
-        Self {
+        let sig = sk.sign(slot, payload.ax_message())?;
+        Some(Self {
             slot,
             block_hash,
             sig,
             signer,
-        }
+        })
     }
 
     /// Returns the slot this vote is for.
@@ -156,10 +217,19 @@ impl NotarFallbackVote {
         &self.block_hash
     }
 
-    /// Checks whether this vote's signature is valid under the given public key.
+    /// Checks whether this vote carries its signer's Ax signature, under the given keys.
     #[must_use]
-    pub fn check_sig(&self, pk: &PublicKey) -> bool {
-        self.sig.verify(&self.payload(), pk)
+    pub fn check_sig(&self, keys: &AxEpochKeys) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify(keys, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Returns the signer of this vote.
+    #[must_use]
+    pub const fn signer(&self) -> ValidatorIndex {
+        self.signer
     }
 
     /// Returns the payload whose bytes this vote signs.
@@ -168,11 +238,25 @@ impl NotarFallbackVote {
     }
 }
 
-impl SignedVote for NotarFallbackVote {
-    fn sig(&self) -> &IndividualSignature {
-        &self.sig
+#[cfg(test)]
+impl NotarFallbackVote {
+    /// Assembles a vote from arbitrary parts, as a malicious peer could send it.
+    pub(crate) const fn from_parts_for_test(
+        slot: Slot,
+        block_hash: BlockHash,
+        sig: AxSignature,
+        signer: ValidatorIndex,
+    ) -> Self {
+        Self {
+            slot,
+            block_hash,
+            sig,
+            signer,
+        }
     }
+}
 
+impl SignedVote for NotarFallbackVote {
     fn signer(&self) -> ValidatorIndex {
         self.signer
     }
@@ -181,21 +265,23 @@ impl SignedVote for NotarFallbackVote {
 /// A signed skip vote.
 ///
 /// This vote is cast when seeing an invalid block or timing out on a slot.
-#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct SkipVote {
     slot: Slot,
-    sig: IndividualSignature,
+    sig: AxSignature,
     signer: ValidatorIndex,
 }
 
 impl SkipVote {
     /// Creates a new skip vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new(slot: Slot, sk: &SecretKey, signer: ValidatorIndex) -> Self {
+    pub fn new(slot: Slot, sk: &AxSigner, signer: ValidatorIndex) -> Option<Self> {
         let payload = VotePayload::Skip(slot);
-        let sig = sk.sign(&payload);
-        Self { slot, sig, signer }
+        let sig = sk.sign(slot, payload.ax_message())?;
+        Some(Self { slot, sig, signer })
     }
 
     /// Returns the slot this vote is for.
@@ -204,10 +290,19 @@ impl SkipVote {
         self.slot
     }
 
-    /// Checks whether this vote's signature is valid under the given public key.
+    /// Checks whether this vote carries its signer's Ax signature, under the given keys.
     #[must_use]
-    pub fn check_sig(&self, pk: &PublicKey) -> bool {
-        self.sig.verify(&self.payload(), pk)
+    pub fn check_sig(&self, keys: &AxEpochKeys) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify(keys, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Returns the signer of this vote.
+    #[must_use]
+    pub const fn signer(&self) -> ValidatorIndex {
+        self.signer
     }
 
     /// Returns the payload whose bytes this vote signs.
@@ -217,10 +312,6 @@ impl SkipVote {
 }
 
 impl SignedVote for SkipVote {
-    fn sig(&self) -> &IndividualSignature {
-        &self.sig
-    }
-
     fn signer(&self) -> ValidatorIndex {
         self.signer
     }
@@ -234,21 +325,23 @@ impl SignedVote for SkipVote {
 /// - `skip` is the total stake of skip votes,
 /// - `sum_notar` is the total stake of notar votes, and
 /// - `max_notar` is the stake of notar votes for the most notarized block.
-#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct SkipFallbackVote {
     slot: Slot,
-    sig: IndividualSignature,
+    sig: AxSignature,
     signer: ValidatorIndex,
 }
 
 impl SkipFallbackVote {
     /// Creates a new skip-fallback vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new(slot: Slot, sk: &SecretKey, signer: ValidatorIndex) -> Self {
+    pub fn new(slot: Slot, sk: &AxSigner, signer: ValidatorIndex) -> Option<Self> {
         let payload = VotePayload::SkipFallback(slot);
-        let sig = sk.sign(&payload);
-        Self { slot, sig, signer }
+        let sig = sk.sign(slot, payload.ax_message())?;
+        Some(Self { slot, sig, signer })
     }
 
     /// Returns the slot this vote is for.
@@ -257,10 +350,19 @@ impl SkipFallbackVote {
         self.slot
     }
 
-    /// Checks whether this vote's signature is valid under the given public key.
+    /// Checks whether this vote carries its signer's Ax signature, under the given keys.
     #[must_use]
-    pub fn check_sig(&self, pk: &PublicKey) -> bool {
-        self.sig.verify(&self.payload(), pk)
+    pub fn check_sig(&self, keys: &AxEpochKeys) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify(keys, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Returns the signer of this vote.
+    #[must_use]
+    pub const fn signer(&self) -> ValidatorIndex {
+        self.signer
     }
 
     /// Returns the payload whose bytes this vote signs.
@@ -270,10 +372,6 @@ impl SkipFallbackVote {
 }
 
 impl SignedVote for SkipFallbackVote {
-    fn sig(&self) -> &IndividualSignature {
-        &self.sig
-    }
-
     fn signer(&self) -> ValidatorIndex {
         self.signer
     }
@@ -286,21 +384,23 @@ impl SignedVote for SkipFallbackVote {
 /// Requires that the validator:
 /// - previously voted notar on the block, AND
 /// - did NOT previously vote skip, skip-fallback, or notar-fallback.
-#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct FinalVote {
     slot: Slot,
-    sig: IndividualSignature,
+    sig: AxSignature,
     signer: ValidatorIndex,
 }
 
 impl FinalVote {
     /// Creates a new finalization vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new(slot: Slot, sk: &SecretKey, signer: ValidatorIndex) -> Self {
+    pub fn new(slot: Slot, sk: &AxSigner, signer: ValidatorIndex) -> Option<Self> {
         let payload = VotePayload::Final(slot);
-        let sig = sk.sign(&payload);
-        Self { slot, sig, signer }
+        let sig = sk.sign(slot, payload.ax_message())?;
+        Some(Self { slot, sig, signer })
     }
 
     /// Returns the slot this vote is for.
@@ -309,10 +409,29 @@ impl FinalVote {
         self.slot
     }
 
-    /// Checks whether this vote's signature is valid under the given public key.
+    /// Checks whether this vote carries its signer's Ax signature, under the given keys.
     #[must_use]
-    pub fn check_sig(&self, pk: &PublicKey) -> bool {
-        self.sig.verify(&self.payload(), pk)
+    pub fn check_sig(&self, keys: &AxEpochKeys) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify(keys, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Checks whether this vote carries its signer's Ax signature, with the signer's
+    /// public keys proven against the on-chain `roots`, see [`AxSignature::verify_with_proof`].
+    #[must_use]
+    pub fn check_sig_with_proof(&self, roots: &AxEpochRoots, proof: &SlotKeysProof) -> bool {
+        let message = self.payload().ax_message();
+        self.sig
+            .verify_with_proof(roots, proof, self.signer, self.slot, message)
+            .is_ok()
+    }
+
+    /// Returns the signer of this vote.
+    #[must_use]
+    pub const fn signer(&self) -> ValidatorIndex {
+        self.signer
     }
 
     /// Returns the payload whose bytes this vote signs.
@@ -322,10 +441,6 @@ impl FinalVote {
 }
 
 impl SignedVote for FinalVote {
-    fn sig(&self) -> &IndividualSignature {
-        &self.sig
-    }
-
     fn signer(&self) -> ValidatorIndex {
         self.signer
     }
@@ -343,8 +458,7 @@ impl SignedVote for FinalVote {
 /// Use this type in contexts where a generic vote is required,
 /// such as when receiving a vote over the network or re-broadcasting during standstill recovery.
 /// For type-safe storage or certificate construction, prefer the concrete vote types.
-#[derive(Clone, Debug, SchemaRead, SchemaWrite)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub enum Vote {
     /// A notarization vote.
     Notar(NotarVote),
@@ -360,55 +474,70 @@ pub enum Vote {
 
 impl Vote {
     /// Creates a new notarization vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
     pub fn new_notar(
         slot: Slot,
         block_hash: BlockHash,
-        sk: &SecretKey,
+        sk: &AxSigner,
         signer: ValidatorIndex,
-    ) -> Self {
-        Self::Notar(NotarVote::new(slot, block_hash, sk, signer))
+    ) -> Option<Self> {
+        NotarVote::new(slot, block_hash, sk, signer).map(Self::Notar)
     }
 
     /// Creates a new notar-fallback vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
     pub fn new_notar_fallback(
         slot: Slot,
         block_hash: BlockHash,
-        sk: &SecretKey,
+        sk: &AxSigner,
         signer: ValidatorIndex,
-    ) -> Self {
-        Self::NotarFallback(NotarFallbackVote::new(slot, block_hash, sk, signer))
+    ) -> Option<Self> {
+        NotarFallbackVote::new(slot, block_hash, sk, signer).map(Self::NotarFallback)
     }
 
     /// Creates a new skip vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new_skip(slot: Slot, sk: &SecretKey, signer: ValidatorIndex) -> Self {
-        Self::Skip(SkipVote::new(slot, sk, signer))
+    pub fn new_skip(slot: Slot, sk: &AxSigner, signer: ValidatorIndex) -> Option<Self> {
+        SkipVote::new(slot, sk, signer).map(Self::Skip)
     }
 
     /// Creates a new skip-fallback vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new_skip_fallback(slot: Slot, sk: &SecretKey, signer: ValidatorIndex) -> Self {
-        Self::SkipFallback(SkipFallbackVote::new(slot, sk, signer))
+    pub fn new_skip_fallback(slot: Slot, sk: &AxSigner, signer: ValidatorIndex) -> Option<Self> {
+        SkipFallbackVote::new(slot, sk, signer).map(Self::SkipFallback)
     }
 
     /// Creates a new finalization vote.
+    ///
+    /// Returns `None` if the signer refuses to sign it, as its one-time keys for this kind
+    /// of vote already signed other messages in the slot, see [`AxSigner::sign`].
     #[must_use]
-    pub fn new_final(slot: Slot, sk: &SecretKey, signer: ValidatorIndex) -> Self {
-        Self::Final(FinalVote::new(slot, sk, signer))
+    pub fn new_final(slot: Slot, sk: &AxSigner, signer: ValidatorIndex) -> Option<Self> {
+        FinalVote::new(slot, sk, signer).map(Self::Final)
     }
 
-    /// Checks whether this vote's signature is valid under the given public key.
+    /// Checks whether this vote carries its signer's Ax signature, under the given keys.
     #[must_use]
     #[hotpath::measure]
-    pub fn check_sig(&self, pk: &PublicKey) -> bool {
+    pub fn check_sig(&self, keys: &AxEpochKeys) -> bool {
         match self {
-            Self::Notar(v) => v.check_sig(pk),
-            Self::NotarFallback(v) => v.check_sig(pk),
-            Self::Skip(v) => v.check_sig(pk),
-            Self::SkipFallback(v) => v.check_sig(pk),
-            Self::Final(v) => v.check_sig(pk),
+            Self::Notar(v) => v.check_sig(keys),
+            Self::NotarFallback(v) => v.check_sig(keys),
+            Self::Skip(v) => v.check_sig(keys),
+            Self::SkipFallback(v) => v.check_sig(keys),
+            Self::Final(v) => v.check_sig(keys),
         }
     }
 
@@ -451,42 +580,77 @@ impl Vote {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::consensus::ValidatorEpochInfo;
     use crate::crypto::merkle::GENESIS_BLOCK_HASH;
+    use crate::test_utils::{TEST_AX_SLOTS, generate_validators_with_ax_keys};
 
     #[test]
     fn basic() {
-        let sk = SecretKey::new(&mut rand::rng());
-        let pk = sk.to_pk();
+        let (signers, epoch_info) = generate_validators_with_ax_keys(1);
+        let epoch_info = ValidatorEpochInfo::new(ValidatorIndex::new(0), Arc::new(epoch_info));
+        let keys = epoch_info.ax_keys().expect("keys were generated");
+        let sk = &signers[0];
+        let v = ValidatorIndex::new(0);
+        let slot = Slot::new(0);
 
-        let vote = Vote::new_notar(
-            Slot::new(0),
-            GENESIS_BLOCK_HASH,
-            &sk,
-            ValidatorIndex::new(0),
-        );
+        let vote = Vote::new_notar(slot, GENESIS_BLOCK_HASH, sk, v).unwrap();
         assert!(matches!(vote, Vote::Notar(_)));
-        assert!(vote.check_sig(&pk));
+        assert!(vote.check_sig(keys));
 
-        let vote = Vote::new_notar_fallback(
-            Slot::new(0),
-            GENESIS_BLOCK_HASH,
-            &sk,
-            ValidatorIndex::new(0),
-        );
+        let vote = Vote::new_notar_fallback(slot, GENESIS_BLOCK_HASH, sk, v).unwrap();
         assert!(matches!(vote, Vote::NotarFallback(_)));
-        assert!(vote.check_sig(&pk));
+        assert!(vote.check_sig(keys));
 
-        let vote = Vote::new_skip(Slot::new(0), &sk, ValidatorIndex::new(0));
+        // the signer casts one of a notarization and a skip vote per slot
+        let vote = Vote::new_skip(slot.next(), sk, v).unwrap();
         assert!(matches!(vote, Vote::Skip(_)));
-        assert!(vote.check_sig(&pk));
+        assert!(vote.check_sig(keys));
 
-        let vote = Vote::new_skip_fallback(Slot::new(0), &sk, ValidatorIndex::new(0));
+        let vote = Vote::new_skip_fallback(slot, sk, v).unwrap();
         assert!(matches!(vote, Vote::SkipFallback(_)));
-        assert!(vote.check_sig(&pk));
+        assert!(vote.check_sig(keys));
 
-        let vote = Vote::new_final(Slot::new(0), &sk, ValidatorIndex::new(0));
+        let vote = Vote::new_final(slot, sk, v).unwrap();
         assert!(matches!(vote, Vote::Final(_)));
-        assert!(vote.check_sig(&pk));
+        assert!(vote.check_sig(keys));
+    }
+
+    #[test]
+    fn refuses_key_reuse() {
+        let (signers, _) = generate_validators_with_ax_keys(1);
+        let sk = &signers[0];
+        let v = ValidatorIndex::new(0);
+        let slot = Slot::new(1);
+        assert!(Vote::new_skip(slot, sk, v).is_some());
+        assert!(
+            Vote::new_skip(slot, sk, v).is_some(),
+            "same message, same key"
+        );
+        assert!(
+            Vote::new_notar(slot, GENESIS_BLOCK_HASH, sk, v).is_none(),
+            "skipped slot"
+        );
+        let next = slot.next();
+        assert!(Vote::new_notar(next, GENESIS_BLOCK_HASH, sk, v).is_some());
+        let other_hash = BlockHash::from(crate::crypto::Hash::random_for_test());
+        assert!(Vote::new_notar(next, other_hash, sk, v).is_none());
+    }
+
+    #[test]
+    fn wrong_slot_fails() {
+        let (signers, epoch_info) = generate_validators_with_ax_keys(1);
+        let epoch_info = ValidatorEpochInfo::new(ValidatorIndex::new(0), Arc::new(epoch_info));
+        let keys = epoch_info.ax_keys().unwrap();
+        let slot = Slot::new(TEST_AX_SLOTS - 1);
+        let vote = Vote::new_final(slot, &signers[0], ValidatorIndex::new(0)).unwrap();
+        assert!(vote.check_sig(keys));
+        let Vote::Final(mut v) = vote else {
+            unreachable!()
+        };
+        v.slot = Slot::new(0);
+        assert!(!Vote::Final(v).check_sig(keys));
     }
 }

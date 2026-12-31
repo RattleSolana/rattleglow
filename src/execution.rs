@@ -29,6 +29,11 @@
 //! [`end_block`]: ExecutionEngine::end_block
 //! [`finalize`]: ExecutionEngine::finalize
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "placeholder execution engine; counts local work only"
+)]
+
 pub mod commitment;
 pub mod state;
 
@@ -77,7 +82,9 @@ impl InProgressBlock {
 pub enum ExecutionEvent {
     /// Execution of a block has completed, successfully or otherwise.
     BlockExecuted {
+        /// Block that was executed.
         block_id: BlockId,
+        /// Outcome of the execution.
         result: Result<ExecutionResult, ExecutionError>,
     },
 }
@@ -99,7 +106,10 @@ pub struct ExecutionResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionError {
     /// A transaction at the given index was invalid.
-    InvalidTransaction { index: usize },
+    InvalidTransaction {
+        /// Index of the invalid transaction in the block.
+        index: usize,
+    },
     /// Conflicting state accesses prevented parallel execution.
     StateConflict,
 }

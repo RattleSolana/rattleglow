@@ -15,13 +15,17 @@
 //! 1. enough shreds in a slice reconstruct that slice, and
 //! 2. enough slices (through the one marked last) reconstruct the block.
 //!
-//! Incoming shreds arrive already signature-verified (see [`ValidatedShred`]).
-//! They come from one either of two paths:
-//! - Dissemination shreds ([`SlotBlockData::add_shred_from_dissemination`])
-//!   feed a single [`BlockData`] and are checked for leader equivocation.
-//! - Repair shreds ([`SlotBlockData::add_shred_from_repair`])
-//!   are filed under their block hash (which is known when initiating repair),
-//!   so distinct blocks coexist without being treated as equivocation.
+//! Shreds carry no signature (white paper v1.2, Definition 51). They come from either of
+//! two paths:
+//! - Dissemination shreds ([`SlotBlockData::add_shred_from_dissemination`]) feed a single
+//!   [`BlockData`]. The disseminator authenticated the relay that sent each, so a position
+//!   of a slice holds at most one shred, the first from its relay. A byzantine relay can
+//!   still send a shred with any header and root, so a slice is put together only from the
+//!   shreds that agree on its predominant [`SliceKey`]. A slice made up by byzantine relays
+//!   gives a block whose hash does not match the leader's block commitment, so the
+//!   blockstore never reports it.
+//! - Repair shreds ([`SlotBlockData::add_shred_from_repair`]) are filed under their block
+//!   hash (which is known when initiating repair), and each was checked against it.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -33,24 +37,32 @@ use wincode::config::DefaultConfig;
 use super::{BlockInfo, BlockstoreEvent};
 use crate::crypto::merkle::{BlockHash, DoubleMerkleTree};
 use crate::shredder::{
-    DeshredError, MAX_DATA_PER_SLICE, RegularShredder, Shredder, SliceCommitment, TOTAL_SHREDS,
-    ValidatedShred,
+    DATA_SHREDS, DeshredError, MAX_DATA_PER_SLICE, RegularShredder, Shredder, SliceKey,
+    TOTAL_SHREDS, ValidatedShred,
 };
 use crate::types::{ReconstructedSlice, SliceIndex, SlicePayload};
 use crate::{Block, Slot};
 
 /// Errors that may be encountered when adding a shred.
 ///
-/// Signature verification is performed by the caller (via [`ValidatedShred`])
-/// before invoking the blockstore, so signature failures cannot surface here.
+/// Shreds are not signed, so no shred proves that the leader equivocated: two block
+/// commitments do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum AddShredError {
+    /// A shred is already stored at this position of the slice.
     #[error("shred is already stored")]
     Duplicate,
-    #[error("shred shows leader equivocation")]
-    Equivocation,
-    #[error("shred was invalid and leader did not equivocate")]
+    /// The shred does not fit the block, as for a slice after the last one.
+    ///
+    /// Any relay can send such a shred, so it says nothing about the leader.
+    #[error("shred does not fit the block")]
     InvalidShred,
+    /// The slice the shreds agree on, or the block of such slices, is not valid.
+    ///
+    /// Unless byzantine relays held at least half the positions of a slice, the leader
+    /// made it, so the caller flags the leader as misbehaving.
+    #[error("slice or block is not valid")]
+    InvalidSlice,
 }
 
 /// Holds all data corresponding to any blocks for a single slot.
@@ -77,10 +89,9 @@ impl SlotBlockData {
         }
     }
 
-    /// Adds a shred receive via block dissemination in the corresponding spot.
+    /// Adds a shred received via block dissemination in the corresponding spot.
     ///
-    /// The shred must already have a verified leader signature (see [`ValidatedShred`]).
-    /// Checks for leader equivocation against any previously stored shred for the slice.
+    /// The disseminator must have authenticated the relay that sent it.
     pub(super) fn add_shred_from_dissemination(
         &mut self,
         shred: ValidatedShred,
@@ -96,8 +107,7 @@ impl SlotBlockData {
 
     /// Adds a shred received via repair to the spot given by block hash.
     ///
-    /// The shred must already have a verified leader signature (see [`ValidatedShred`]).
-    /// Performs validity checks except for leader equivocation across blocks.
+    /// The shred must already be checked against the block hash, see [`crate::repair`].
     pub(super) fn add_shred_from_repair(
         &mut self,
         hash: BlockHash,
@@ -117,7 +127,7 @@ impl SlotBlockData {
     /// Unlike [`Self::add_shred_from_dissemination`] and [`Self::add_shred_from_repair`],
     /// the caller already holds all [`TOTAL_SHREDS`] freshly produced shreds
     /// and the decoded slice payload.
-    /// No deshredding, Merkle verification or equivocation check are performed.
+    /// No deshredding or Merkle verification are performed.
     ///
     /// Returns `(is_first_slice, completed_block)`.
     /// The first flag urges the caller to emit a [`BlockstoreEvent::FirstShred`],
@@ -170,6 +180,8 @@ pub(super) struct BlockData {
     /// Potentially completely restored block.
     pub(super) completed: Option<(BlockHash, Block)>,
     /// Any shreds of this block stored so far, indexed by slice index.
+    ///
+    /// The shreds of a slice may disagree on its [`SliceKey`], if byzantine relays sent some.
     pub(super) shreds: BTreeMap<SliceIndex, [Option<ValidatedShred>; TOTAL_SHREDS]>,
     /// Any already reconstructed slices of this block.
     pub(super) slices: BTreeMap<SliceIndex, ReconstructedSlice>,
@@ -177,11 +189,6 @@ pub(super) struct BlockData {
     pub(super) last_slice: Option<SliceIndex>,
     /// Double merkle tree of this block, only known if block has been reconstructed.
     pub(super) double_merkle_tree: Option<DoubleMerkleTree>,
-    /// Cache of [`SliceCommitment`]s verified earlier.
-    ///
-    /// Lets [`ValidatedShred::try_new`] short-circuit verification for the same slice.
-    /// This is also what allows us to detect leader equivocation.
-    pub(super) commitment_cache: BTreeMap<SliceIndex, SliceCommitment>,
 }
 
 impl BlockData {
@@ -194,7 +201,6 @@ impl BlockData {
             slices: BTreeMap::new(),
             last_slice: None,
             double_merkle_tree: None,
-            commitment_cache: BTreeMap::new(),
         }
     }
 
@@ -207,29 +213,14 @@ impl BlockData {
         let header = &shred.payload().header;
         debug_assert_eq!(header.slot, self.slot);
         let slice_index = header.slice_index;
-        let is_last = header.is_last;
 
-        // first shred for a slice populates the commitment cache;
-        // a later shred with a different valid commitment proves leader equivocation
-        match self.commitment_cache.entry(slice_index) {
-            Entry::Occupied(entry) if entry.get() != &shred.commitment() => {
-                return Err(AddShredError::Equivocation);
-            }
-            Entry::Occupied(_) => {}
-            Entry::Vacant(entry) => {
-                entry.insert(shred.commitment());
-            }
+        // NOTE: Only a reconstructed slice sets the last slice: one shred's header is no
+        // evidence, as any relay can send a shred with any header.
+        if self.last_slice.is_some_and(|l| slice_index > l) {
+            return Err(AddShredError::InvalidShred);
         }
-
-        match self.last_slice {
-            None if is_last => self.mark_last_slice(slice_index),
-            None => {}
-            Some(l) => {
-                let consistent = (slice_index < l && !is_last) || (slice_index == l && is_last);
-                if !consistent {
-                    return Err(AddShredError::Equivocation);
-                }
-            }
+        if self.slices.contains_key(&slice_index) {
+            return Err(AddShredError::Duplicate);
         }
 
         let is_first_shred = self.shreds.is_empty();
@@ -253,10 +244,10 @@ impl BlockData {
 
         match self.try_reconstruct_slice(slice_index, shredder) {
             ReconstructSliceResult::NoAction => Ok(None),
-            ReconstructSliceResult::Error => Err(AddShredError::InvalidShred),
+            ReconstructSliceResult::Error => Err(AddShredError::InvalidSlice),
             ReconstructSliceResult::Complete => match self.try_reconstruct_block() {
                 ReconstructBlockResult::NoAction => Ok(None),
-                ReconstructBlockResult::Error => Err(AddShredError::InvalidShred),
+                ReconstructBlockResult::Error => Err(AddShredError::InvalidSlice),
                 ReconstructBlockResult::Complete(block_info) => Ok(Some(BlockstoreEvent::Block {
                     slot: self.slot,
                     block_info,
@@ -282,10 +273,10 @@ impl BlockData {
         let slot = self.slot;
         let any_shred = &shreds[0];
         let slice_index = any_shred.payload().header.slice_index;
-        let commitment = any_shred.commitment();
+        let key = any_shred.key();
         // check consistency of the shreds
         debug_assert!(
-            shreds.iter().all(|s| s.commitment() == commitment),
+            shreds.iter().all(|s| s.key() == key),
             "own shreds inconsistent for slice {slice_index} in slot {slot}",
         );
         // build the slice from the shreds so the two can't disagree
@@ -294,12 +285,10 @@ impl BlockData {
         debug_assert_eq!(slice.slot, slot);
         let is_first = self.shreds.is_empty();
 
-        // commitment is trusted: we built and signed these shreds ourselves
         debug_assert!(
-            !self.commitment_cache.contains_key(&slice_index),
+            !self.slices.contains_key(&slice_index),
             "own slice {slice_index} added twice in slot {slot}"
         );
-        self.commitment_cache.insert(slice_index, commitment);
 
         // leader produces each slice once, in order, and stops after the last,
         // so the `last_slice` index must never already be set
@@ -345,12 +334,19 @@ impl BlockData {
             Entry::Vacant(entry) => entry,
         };
 
-        // missing shreds are reconstructed in place into `slice_shreds`
         let slice_shreds = self
             .shreds
             .get_mut(&index)
             .expect("caller must insert at least one shred before reconstructing");
-        let reconstructed_slice = match shredder.deshred(slice_shreds) {
+        let Some(key) = predominant_key(slice_shreds) else {
+            return ReconstructSliceResult::NoAction;
+        };
+        // NOTE: Only the shreds with the predominant key take part; missing shreds are
+        // reconstructed in place into `matching`.
+        let mut matching = slice_shreds
+            .clone()
+            .map(|shred| shred.filter(|shred| shred.key() == key));
+        let reconstructed_slice = match shredder.deshred(&mut matching) {
             Ok(slice) => slice,
             Err(DeshredError::NotEnoughShreds) => return ReconstructSliceResult::NoAction,
             rest => {
@@ -362,8 +358,27 @@ impl BlockData {
             warn!("reconstructed slice {index} in slot {slot} expected to contain parent");
             return ReconstructSliceResult::Error;
         }
+        *slice_shreds = matching;
 
+        let is_last = reconstructed_slice.is_last;
         entry.insert(reconstructed_slice);
+        match self.last_slice {
+            None if is_last => self.mark_last_slice(index),
+            None => {}
+            Some(l) => {
+                let consistent = (index < l && !is_last) || (index == l && is_last);
+                if !consistent {
+                    warn!("slice {index} in slot {slot} contradicts last slice {l}");
+                    return ReconstructSliceResult::Error;
+                }
+            }
+        }
+        if let Some(l) = self.last_slice
+            && self.slices.range(..l).any(|(_, s)| s.is_last)
+        {
+            warn!("slot {slot} has a slice marked last before slice {l}");
+            return ReconstructSliceResult::Error;
+        }
         trace!("reconstructed slice {index} in slot {slot}");
 
         ReconstructSliceResult::Complete
@@ -382,7 +397,7 @@ impl BlockData {
         let Some(last_slice) = self.last_slice else {
             return ReconstructBlockResult::NoAction;
         };
-        if self.slices.len() != last_slice.inner() + 1 {
+        if self.slices.len() != last_slice.inner().saturating_add(1) {
             trace!("don't have all slices for slot {slot} yet");
             return ReconstructBlockResult::NoAction;
         }
@@ -435,6 +450,13 @@ impl BlockData {
             transactions.append(&mut txs);
         }
 
+        // NOTE: The leader chose the parent. Others build on and vote for this block
+        // based on it, and expect parents to come before their children.
+        if parent.0 >= slot {
+            warn!("block in slot {slot} names parent in slot {}", parent.0);
+            return ReconstructBlockResult::Error;
+        }
+
         let block = Block {
             _slot: slot,
             hash: block_hash.clone(),
@@ -454,10 +476,27 @@ impl BlockData {
     }
 }
 
+/// Returns the [`SliceKey`] that at least [`DATA_SHREDS`] of the shreds share, if any.
+///
+/// At most one key can be shared by [`DATA_SHREDS`] of the [`TOTAL_SHREDS`] positions,
+/// unless two keys have exactly half each; then the smaller key is returned. Either way
+/// the slice put together is only used if the block's hash matches the leader's commitment.
+fn predominant_key(shreds: &[Option<ValidatedShred>; TOTAL_SHREDS]) -> Option<SliceKey> {
+    let mut counts: BTreeMap<SliceKey, usize> = BTreeMap::new();
+    for shred in shreds.iter().flatten() {
+        let count = counts.entry(shred.key()).or_default();
+        // NOTE: At most `TOTAL_SHREDS` shreds, so this cannot overflow.
+        *count = count.saturating_add(1);
+    }
+    counts
+        .into_iter()
+        .find(|(_, count)| *count >= DATA_SHREDS)
+        .map(|(key, _)| key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::signature::SecretKey;
     use crate::shredder::{DATA_SHREDS, ShredIndex, TOTAL_SHREDS};
     use crate::test_utils::create_random_block;
     use crate::types::Slice;
@@ -465,10 +504,9 @@ mod tests {
     fn handle_slice(
         block_data: &mut BlockData,
         slice: Slice,
-        sk: &SecretKey,
     ) -> (Vec<BlockstoreEvent>, Result<(), AddShredError>) {
         let mut shredder = RegularShredder::default();
-        let shreds = shredder.shred(&slice, sk).unwrap();
+        let shreds = shredder.shred(&slice).unwrap();
         let mut events = vec![];
         for shred in shreds {
             match block_data.add_shred(shred, &mut shredder) {
@@ -494,14 +532,13 @@ mod tests {
 
     #[test]
     fn reconstruct_slice_and_shreds() {
-        let sk = SecretKey::new(&mut rand::rng());
         let slot = Slot::new(123);
 
         // manage to construct block from just enough shreds
         let slices = create_random_block(slot, 1);
         let mut block_data = BlockData::new(slot);
         let mut shredder = RegularShredder::default();
-        let shreds = shredder.shred(&slices[0], &sk).unwrap();
+        let shreds = shredder.shred(&slices[0]).unwrap();
         let mut events = vec![];
         for shred in shreds.into_iter().skip(TOTAL_SHREDS - DATA_SHREDS) {
             if let Some(event) = block_data.add_shred(shred, &mut shredder).unwrap() {
@@ -520,13 +557,11 @@ mod tests {
 
     #[test]
     fn reconstruct_slice_invalid_parent() {
-        let sk = SecretKey::new(&mut rand::rng());
         let slot = Slot::new(123);
 
         // manage to construct a valid block
         let slices = create_random_block(slot, 1);
-        let (events, res) =
-            handle_slice(&mut BlockData::new(slices[0].slot), slices[0].clone(), &sk);
+        let (events, res) = handle_slice(&mut BlockData::new(slices[0].slot), slices[0].clone());
         let () = res.unwrap();
         assert_eq!(events.len(), 2);
         let first_shred_event = BlockstoreEvent::FirstShred(slot);
@@ -544,9 +579,8 @@ mod tests {
         // do not construct a valid block when slice is invalid
         let mut slices = create_random_block(slot, 1);
         slices[0].parent = None;
-        let (events, res) =
-            handle_slice(&mut BlockData::new(slices[0].slot), slices[0].clone(), &sk);
-        assert_eq!(res.unwrap_err(), AddShredError::InvalidShred);
+        let (events, res) = handle_slice(&mut BlockData::new(slices[0].slot), slices[0].clone());
+        assert_eq!(res.unwrap_err(), AddShredError::InvalidSlice);
         assert_eq!(events.len(), 1);
         let first_shred_event = BlockstoreEvent::FirstShred(slot);
         assert_eq!(events[0].clone(), first_shred_event);
@@ -555,7 +589,6 @@ mod tests {
     // If a subsequent slice switches parent to the original, the block is not reconstructed.
     #[test]
     fn reconstruct_block_optimistic_handover_duplicate_parent() {
-        let sk = SecretKey::new(&mut rand::rng());
         let slot = Slot::new(123);
         let mut slices = create_random_block(slot, 3);
         slices[2].parent = slices[0].parent.clone();
@@ -563,12 +596,12 @@ mod tests {
         let mut block_data = BlockData::new(slot);
         let mut events = vec![];
         for (ind, slice) in slices.into_iter().enumerate() {
-            let (mut evs, res) = handle_slice(&mut block_data, slice, &sk);
+            let (mut evs, res) = handle_slice(&mut block_data, slice);
             events.append(&mut evs);
             if ind == 0 || ind == 1 {
                 let () = res.unwrap();
             } else {
-                assert_eq!(res.unwrap_err(), AddShredError::InvalidShred);
+                assert_eq!(res.unwrap_err(), AddShredError::InvalidSlice);
             }
         }
         assert_eq!(events.len(), 1);
@@ -581,7 +614,6 @@ mod tests {
     // Two switches of parents do not reconstruct block.
     #[test]
     fn reconstruct_block_optimistic_handover_two_switches() {
-        let sk = SecretKey::new(&mut rand::rng());
         let slot = Slot::new(123);
         let mut slices = create_random_block(slot, 3);
         let parent = slices[0].parent.clone().unwrap();
@@ -595,12 +627,12 @@ mod tests {
         let mut block_data = BlockData::new(slot);
         let mut events = vec![];
         for (ind, slice) in slices.into_iter().enumerate() {
-            let (mut evs, res) = handle_slice(&mut block_data, slice, &sk);
+            let (mut evs, res) = handle_slice(&mut block_data, slice);
             events.append(&mut evs);
             if ind == 0 || ind == 1 {
                 let () = res.unwrap();
             } else {
-                assert_eq!(res.unwrap_err(), AddShredError::InvalidShred);
+                assert_eq!(res.unwrap_err(), AddShredError::InvalidSlice);
             }
         }
         assert_eq!(events.len(), 1);
@@ -610,10 +642,31 @@ mod tests {
         }
     }
 
+    // A parent in the same or a later slot does not reconstruct block.
+    #[test]
+    fn reconstruct_block_parent_not_before_slot() {
+        let slot = Slot::new(123);
+        for (parent_slot, switch) in [(slot, false), (slot.next(), false), (slot, true)] {
+            let mut slices = create_random_block(slot, 2);
+            let index = usize::from(switch);
+            let hash = slices[0].parent.clone().unwrap().1;
+            slices[index].parent = Some((parent_slot, hash));
+
+            let mut block_data = BlockData::new(slot);
+            for (ind, slice) in slices.into_iter().enumerate() {
+                let (_, res) = handle_slice(&mut block_data, slice);
+                if ind == 0 {
+                    let () = res.unwrap();
+                } else {
+                    assert_eq!(res.unwrap_err(), AddShredError::InvalidSlice);
+                }
+            }
+        }
+    }
+
     // Optimistic handover works.
     #[test]
     fn reconstruct_block_optimistic_handover_works() {
-        let sk = SecretKey::new(&mut rand::rng());
         let slot = Slot::new(123);
         let mut slices = create_random_block(slot, 3);
         let parent = slices[0].parent.clone().unwrap();
@@ -624,7 +677,7 @@ mod tests {
         let mut block_data = BlockData::new(slot);
         let mut events = vec![];
         for slice in slices {
-            let (mut evs, res) = handle_slice(&mut block_data, slice, &sk);
+            let (mut evs, res) = handle_slice(&mut block_data, slice);
             events.append(&mut evs);
             let () = res.unwrap();
         }
@@ -645,42 +698,124 @@ mod tests {
         }
     }
 
-    fn assert_conflicting_slice_is_equivocation(index: usize, is_last: bool) {
-        let sk = SecretKey::new(&mut rand::rng());
+    /// Declares slice 2 of a 3-slice block as its last, then adds the shreds of a slice at
+    /// `index` with the given last-slice flag, and returns what adding them gave.
+    fn add_conflicting_slice(
+        index: usize,
+        is_last: bool,
+    ) -> (BlockData, Result<(), AddShredError>) {
         let slot = Slot::new(123);
-
-        // declare slice 2 as the block's last slice
         let base = create_random_block(slot, 3);
         let mut block_data = BlockData::new(slot);
-        let (_, res) = handle_slice(&mut block_data, base[2].clone(), &sk);
+        let (_, res) = handle_slice(&mut block_data, base[2].clone());
         res.expect("valid last slice should be accepted");
         assert_eq!(block_data.last_slice, Some(SliceIndex::new_for_test(2)));
 
-        // construct a conflicting slice with valid payload
         let mut conflicting = base[1].clone();
         conflicting.slice_index = SliceIndex::new_for_test(index);
         conflicting.is_last = is_last;
-        let (_, res) = handle_slice(&mut block_data, conflicting, &sk);
-        assert_eq!(res, Err(AddShredError::Equivocation));
+        let (_, res) = handle_slice(&mut block_data, conflicting);
+        (block_data, res)
     }
 
     #[test]
-    fn second_last_slice_before_declared_last_is_equivocation() {
-        assert_conflicting_slice_is_equivocation(1, true);
+    fn second_last_slice_before_declared_last_is_invalid() {
+        let (_, res) = add_conflicting_slice(1, true);
+        assert_eq!(res, Err(AddShredError::InvalidSlice));
     }
 
     #[test]
-    fn second_last_slice_after_declared_last_is_equivocation() {
-        assert_conflicting_slice_is_equivocation(3, true);
+    fn slices_beyond_declared_last_are_rejected() {
+        for is_last in [true, false] {
+            let (_, res) = add_conflicting_slice(3, is_last);
+            assert_eq!(res, Err(AddShredError::InvalidShred));
+        }
     }
 
     #[test]
-    fn non_last_slice_with_same_index_is_equivocation() {
-        assert_conflicting_slice_is_equivocation(2, false);
+    fn shreds_for_a_reconstructed_slice_are_duplicates() {
+        let (block_data, res) = add_conflicting_slice(2, false);
+        assert_eq!(res, Ok(()));
+        assert_eq!(block_data.last_slice, Some(SliceIndex::new_for_test(2)));
+    }
+
+    /// Returns the shreds of `slice`, with those at `forged` positions taken from `fake`.
+    fn mixed_shreds(
+        slice: &Slice,
+        fake: &Slice,
+        forged: std::ops::Range<usize>,
+    ) -> Vec<ValidatedShred> {
+        let mut shredder = RegularShredder::default();
+        let real = shredder.shred(slice).unwrap();
+        let fake = shredder.shred(fake).unwrap();
+        real.into_iter()
+            .zip(fake)
+            .enumerate()
+            .map(|(i, (real, fake))| if forged.contains(&i) { fake } else { real })
+            .collect()
+    }
+
+    /// Adds the shreds, and returns the block hash if they completed the block.
+    fn add_all(block_data: &mut BlockData, shreds: Vec<ValidatedShred>) -> Option<BlockHash> {
+        let mut shredder = RegularShredder::default();
+        let mut hash = None;
+        for shred in shreds {
+            if let Ok(Some(event @ BlockstoreEvent::Block { .. })) =
+                block_data.add_shred(shred, &mut shredder)
+            {
+                hash = Some(get_block_hash_from_votor_event(&event));
+            }
+        }
+        hash
     }
 
     #[test]
-    fn non_last_slice_beyond_declared_last_is_equivocation() {
-        assert_conflicting_slice_is_equivocation(3, false);
+    fn slice_from_predominant_root() {
+        let slot = Slot::new(123);
+        let real = create_random_block(slot, 1);
+        let fake = create_random_block(slot, 1);
+        let mut shredder = RegularShredder::default();
+        let real_root = shredder.shred(&real[0]).unwrap()[0].slice_root().clone();
+        let expected = DoubleMerkleTree::new([&real_root]).get_root();
+
+        // byzantine relays send a fake slice at fewer than half the positions,
+        // some of them before any correct relay
+        for forged in [0..DATA_SHREDS - 1, 10..30, TOTAL_SHREDS - 20..TOTAL_SHREDS] {
+            let mut block_data = BlockData::new(slot);
+            let shreds = mixed_shreds(&real[0], &fake[0], forged);
+            assert_eq!(add_all(&mut block_data, shreds), Some(expected.clone()));
+            // only shreds of the real slice are kept
+            let kept = block_data.shreds.get(&SliceIndex::first()).unwrap();
+            assert!(kept.iter().flatten().all(|s| s.slice_root() == &real_root));
+        }
+    }
+
+    #[test]
+    fn forged_last_flag_does_not_cut_the_block() {
+        let slot = Slot::new(123);
+        let real = create_random_block(slot, 2);
+        // a fake slice 0 that claims to be the last, at a few positions
+        let mut fake = real[0].clone();
+        fake.is_last = true;
+        let mut block_data = BlockData::new(slot);
+        let mut shreds = mixed_shreds(&real[0], &fake, 0..5);
+        shreds.extend(mixed_shreds(&real[1], &real[1], 0..0));
+        let hash = add_all(&mut block_data, shreds);
+        assert!(hash.is_some(), "block should complete with both slices");
+        assert_eq!(block_data.last_slice, Some(SliceIndex::new_for_test(1)));
+    }
+
+    #[test]
+    fn half_forged_slice_gives_another_block() {
+        // NOTE: Byzantine relays holding half the positions can make up a slice; its
+        // block's hash then does not match the leader's commitment, which the blockstore
+        // waits for before reporting a block.
+        let slot = Slot::new(123);
+        let real = create_random_block(slot, 1);
+        let fake = create_random_block(slot, 1);
+        let mut block_data = BlockData::new(slot);
+        let shreds = mixed_shreds(&real[0], &fake[0], 0..DATA_SHREDS);
+        let hash = add_all(&mut block_data, shreds);
+        assert!(hash.is_some());
     }
 }

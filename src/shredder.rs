@@ -13,7 +13,8 @@
 //!
 //! Finally, it defines the relevant low-level data type:
 //! - [`Shred`] is a single part of the block that fits into a UDP datagram,
-//!   that also contains the slice header, Merkle path and leader signature.
+//!   that also contains the slice header and Merkle path. Shreds are not signed
+//!   (white paper v1.2, Definition 51): relays authenticate each hop instead.
 //!
 //! It also uses the [`Slice`] struct defined in the [`crate::types::slice`] module.
 
@@ -31,9 +32,8 @@ use self::reed_solomon::{
     RawShreds, ReedSolomonCoder, ReedSolomonDeshredError, ReedSolomonShredError,
 };
 pub use self::shred_index::ShredIndex;
-pub use self::validated_shred::{ShredValidationError, ValidatedShred};
+pub use self::validated_shred::ValidatedShred;
 use crate::crypto::merkle::{SliceMerkleTree, SliceProof, SliceRoot};
-use crate::crypto::signature::{SecretKey, Signature};
 use crate::crypto::{MerkleTree, cipher, hash};
 use crate::shredder::validated_shreds::ValidatedShreds;
 use crate::types::{ReconstructedSlice, Slice, SliceHeader, SlicePayload, SlicePayloadError};
@@ -56,6 +56,7 @@ pub const MAX_DATA_PER_SLICE: usize = MAX_DATA_PER_SLICE_AFTER_PADDING - 1;
 /// Errors that may occur during shredding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ShredError {
+    /// The payload does not fit into one slice.
     #[error("too much data to fit into slice")]
     TooMuchData,
 }
@@ -71,14 +72,19 @@ impl From<ReedSolomonShredError> for ShredError {
 /// Errors that may occur during deshredding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum DeshredError {
+    /// The shreds are not in their positions, or not all of the same slice.
     #[error("shreds array contains invalid sequence")]
     InvalidLayout,
+    /// Fewer shreds than needed to decode the slice.
     #[error("not enough shreds to deshred")]
     NotEnoughShreds,
+    /// The decoded payload does not fit into one slice.
     #[error("too much data to fit into slice")]
     TooMuchData,
+    /// The decoded bytes are not a valid slice payload.
     #[error("could not deshred malformed input")]
     BadEncoding,
+    /// The re-encoded shreds do not match the slice's Merkle root.
     #[error("shreds are part of invalid Merkle tree")]
     InvalidMerkleTree,
 }
@@ -110,9 +116,12 @@ impl From<SlicePayloadError> for DeshredError {
     }
 }
 
+/// Payload of a shred, either erasure-coded data of the slice or coding.
 #[derive(Clone, Debug, SchemaRead, SchemaWrite)]
 pub enum ShredPayloadType {
+    /// A data shred.
     Data(ShredPayload),
+    /// A coding shred.
     Coding(ShredPayload),
 }
 
@@ -122,14 +131,13 @@ pub enum ShredPayloadType {
 #[derive(Clone, Debug, SchemaRead, SchemaWrite)]
 pub struct Shred {
     payload_type: ShredPayloadType,
-    slice_sig: Signature,
     merkle_path: SliceProof,
 }
 
 impl Shred {
     /// Verifies only the Merkle proof of this shred against the given root.
     ///
-    /// For full verification, see [`ValidatedShred::try_new`].
+    /// [`ValidatedShred::new`] derives the root from the proof instead.
     #[must_use]
     pub fn verify_path_only(&self, root: &SliceRoot) -> bool {
         SliceMerkleTree::check_proof(
@@ -190,30 +198,34 @@ impl ShredPayload {
     /// Returns the index of this shred within the entire slot.
     #[must_use]
     pub fn index_in_slot(&self) -> usize {
-        self.header.slice_index.inner() * TOTAL_SHREDS + *self.shred_index
+        // NOTE: Slice indices are bounded by the slices a block may have.
+        self.header
+            .slice_index
+            .inner()
+            .saturating_mul(TOTAL_SHREDS)
+            .saturating_add(*self.shred_index)
     }
 }
 
-/// Number of bytes in the commitment that the leader signs for each slice.
+/// Number of bytes in a [`SliceKey`].
 ///
 /// Layout: `slot` (u64 LE) || `slice_index` (u64 LE) || `is_last` (u8) || `slice_root` (32 B).
-const SLICE_COMMITMENT_LEN: usize = 8 + 8 + 1 + 32;
+const SLICE_KEY_LEN: usize = 8 + 8 + 1 + 32;
 
-/// Commitment the leader signs for each slice.
+/// What the shreds of one slice agree on: its header and its Merkle root.
 ///
-/// Binding the `SliceHeader` into the signature prevents replay attacks.
-/// A shred for slot `s`, slice `i` is never valid for slot `s'` or slice `i'`.
-/// What this commitment covers is determined by the crate-private `new` constructor.
-///
-/// This is an opaque capability, obtainable only via [`ValidatedShred::commitment`].
-/// The inner byte layout is a protocol detail, not a stable API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SliceCommitment([u8; SLICE_COMMITMENT_LEN]);
+/// Shreds carry no signature of the leader (Definition 51), so a byzantine relay can send a
+/// shred with any header and root at its own positions. A slice is put together only from
+/// shreds that share one key, the one most shreds of the slice carry (the predominant slice
+/// root of Section 5.3). A wrong slice is caught once the block's hash does not match the
+/// leader's block commitment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SliceKey([u8; SLICE_KEY_LEN]);
 
-impl SliceCommitment {
-    /// Creates a [`SliceCommitment`] covering a [`SliceHeader`] and a [`SliceRoot`].
+impl SliceKey {
+    /// Creates the [`SliceKey`] of a [`SliceHeader`] and a [`SliceRoot`].
     pub(crate) fn new(header: &SliceHeader, slice_root: &SliceRoot) -> Self {
-        let mut buf = [0u8; SLICE_COMMITMENT_LEN];
+        let mut buf = [0u8; SLICE_KEY_LEN];
         buf[0..8].copy_from_slice(&header.slot.inner().to_le_bytes());
         buf[8..16].copy_from_slice(&(header.slice_index.inner() as u64).to_le_bytes());
         buf[16] = u8::from(header.is_last);
@@ -222,7 +234,7 @@ impl SliceCommitment {
     }
 }
 
-impl AsRef<[u8]> for SliceCommitment {
+impl AsRef<[u8]> for SliceKey {
     fn as_ref(&self) -> &[u8] {
         &self.0
     }
@@ -257,11 +269,7 @@ pub trait Shredder: Default {
     ///   shredding process fails for any implementation-specific reason.
     /// - Should always return [`ShredError::TooMuchData`] if the `slice` is
     ///   too big, i.e., more than [`Shredder::MAX_DATA_SIZE`] bytes.
-    fn shred(
-        &mut self,
-        slice: &Slice,
-        sk: &SecretKey,
-    ) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError>;
+    fn shred(&mut self, slice: &Slice) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError>;
 
     /// Puts the given shreds back together into a complete slice, in place.
     ///
@@ -296,7 +304,6 @@ pub trait Shredder: Default {
         let any_shred = validated.any_shred();
         let slice_root = any_shred.slice_root().clone();
         let header = any_shred.payload().header;
-        let slice_sig = any_shred.as_shred().slice_sig;
 
         // additional Merkle tree validity check
         // NOTE: This is necessary to catch maliciously constructed slices.
@@ -305,8 +312,8 @@ pub trait Shredder: Default {
         let payload = SlicePayload::try_from(payload_bytes.as_slice())?;
         let slice = ReconstructedSlice::from_parts(payload, any_shred, slice_root);
 
-        // reconstruct missing output shreds (with root, path, sig) in place
-        fill_missing_shreds(shreds, header, raw_shreds, &tree, slice_sig);
+        // reconstruct missing output shreds (with root and path) in place
+        fill_missing_shreds(shreds, header, raw_shreds, &tree);
         Ok(slice)
     }
 
@@ -317,6 +324,10 @@ pub trait Shredder: Default {
     /// together with all [`TOTAL_SHREDS`] reconstructed raw shreds.
     ///
     /// NOTE: This is not part of the public API; use [`Shredder::deshred()`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DeshredError`] if the shreds cannot be decoded into a slice payload.
     fn deshred_validated_shreds(
         &mut self,
         shreds: ValidatedShreds,
@@ -334,14 +345,10 @@ impl Shredder for RegularShredder {
     const DATA_OUTPUT_SHREDS: usize = DATA_SHREDS;
     const CODING_OUTPUT_SHREDS: usize = TOTAL_SHREDS - DATA_SHREDS;
 
-    fn shred(
-        &mut self,
-        slice: &Slice,
-        sk: &SecretKey,
-    ) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
+    fn shred(&mut self, slice: &Slice) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
         let header = slice.header();
         let raw_shreds = self.0.shred(&slice.payload_bytes())?;
-        Ok(data_and_coding_to_output_shreds(header, raw_shreds, sk))
+        Ok(data_and_coding_to_output_shreds(header, raw_shreds))
     }
 
     fn deshred_validated_shreds(
@@ -366,15 +373,11 @@ impl Shredder for CodingOnlyShredder {
     const DATA_OUTPUT_SHREDS: usize = 0;
     const CODING_OUTPUT_SHREDS: usize = TOTAL_SHREDS;
 
-    fn shred(
-        &mut self,
-        slice: &Slice,
-        sk: &SecretKey,
-    ) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
+    fn shred(&mut self, slice: &Slice) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
         let header = slice.header();
         let mut raw_shreds = self.0.shred(&slice.payload_bytes())?;
         raw_shreds.data = vec![];
-        Ok(data_and_coding_to_output_shreds(header, raw_shreds, sk))
+        Ok(data_and_coding_to_output_shreds(header, raw_shreds))
     }
 
     fn deshred_validated_shreds(
@@ -408,11 +411,7 @@ impl Shredder for PetsShredder {
     const DATA_OUTPUT_SHREDS: usize = DATA_SHREDS - 1;
     const CODING_OUTPUT_SHREDS: usize = TOTAL_SHREDS - DATA_SHREDS + 1;
 
-    fn shred(
-        &mut self,
-        slice: &Slice,
-        sk: &SecretKey,
-    ) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
+    fn shred(&mut self, slice: &Slice) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
         let header = slice.header();
         let mut payload = slice.payload_bytes();
 
@@ -423,7 +422,7 @@ impl Shredder for PetsShredder {
         // delete data shred containing key
         raw_shreds.data.pop();
 
-        Ok(data_and_coding_to_output_shreds(header, raw_shreds, sk))
+        Ok(data_and_coding_to_output_shreds(header, raw_shreds))
     }
 
     fn deshred_validated_shreds(
@@ -459,11 +458,7 @@ impl Shredder for AontShredder {
     const DATA_OUTPUT_SHREDS: usize = DATA_SHREDS;
     const CODING_OUTPUT_SHREDS: usize = TOTAL_SHREDS - DATA_SHREDS;
 
-    fn shred(
-        &mut self,
-        slice: &Slice,
-        sk: &SecretKey,
-    ) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
+    fn shred(&mut self, slice: &Slice) -> Result<[ValidatedShred; TOTAL_SHREDS], ShredError> {
         let header = slice.header();
         let mut payload = slice.payload_bytes();
 
@@ -473,7 +468,7 @@ impl Shredder for AontShredder {
         payload.extend(key.iter().zip(hash.as_ref()).map(|(k, h)| k ^ h));
 
         let raw_shreds = self.0.shred(&payload)?;
-        Ok(data_and_coding_to_output_shreds(header, raw_shreds, sk))
+        Ok(data_and_coding_to_output_shreds(header, raw_shreds))
     }
 
     fn deshred_validated_shreds(
@@ -527,23 +522,20 @@ fn decrypt_payload(
     Ok(buffer)
 }
 
-/// Generates the Merkle tree, signs the root, and outputs shreds.
+/// Generates the Merkle tree and outputs shreds.
 ///
-/// Each returned shred contains the Merkle root, its own path and the signature.
+/// Each returned shred contains its own Merkle path.
 fn data_and_coding_to_output_shreds(
     header: SliceHeader,
     raw_shreds: RawShreds,
-    sk: &SecretKey,
 ) -> [ValidatedShred; TOTAL_SHREDS] {
     let tree = build_merkle_tree(&raw_shreds);
-    let slice_root = tree.get_root();
-    let slice_sig = sk.sign_bytes(SliceCommitment::new(&header, &slice_root).as_ref());
-    assemble_output_shreds(header, raw_shreds, &tree, slice_sig)
+    assemble_output_shreds(header, raw_shreds, &tree)
 }
 
 /// Assembles the reconstructed `raw_shreds` into the final output shreds.
 ///
-/// Puts the `raw_shreds` together with the `header`, `slice_sig`,
+/// Puts the `raw_shreds` together with the `header`
 /// and a Merkle proof generated from the given `tree`.
 /// Used both when producing our own block and when reconstructing another leader's block.
 ///
@@ -552,37 +544,36 @@ fn assemble_output_shreds(
     header: SliceHeader,
     raw_shreds: RawShreds,
     tree: &SliceMerkleTree,
-    slice_sig: Signature,
 ) -> [ValidatedShred; TOTAL_SHREDS] {
     let mut shreds = [const { None }; TOTAL_SHREDS];
-    fill_missing_shreds(&mut shreds, header, raw_shreds, tree, slice_sig);
+    fill_missing_shreds(&mut shreds, header, raw_shreds, tree);
     shreds.map(|shred| shred.expect("fill_missing_shreds fills all empty entries"))
 }
 
 /// Reconstructs missing output shreds (data first, then coding) in place.
 ///
-/// For each missing shred, reconstructs the missing shred from the given `raw_shreds`,
-/// the slice's Merkle `tree`, and `slice_sig`.
+/// For each missing shred, reconstructs the missing shred from the given `raw_shreds`
+/// and the slice's Merkle `tree`.
 /// Fills them into their respective positions in `shreds`.
 /// Already present shreds are left untouched.
 ///
-/// Used both when producing our own block
-/// (signature freshly created over the root, see [`data_and_coding_to_output_shreds`])
-/// and when reconstructing another leader's block
-/// (signature copied from a received shred, see [`Shredder::deshred`]).
+/// Used both when producing our own block (see [`data_and_coding_to_output_shreds`])
+/// and when reconstructing another leader's block (see [`Shredder::deshred`]).
 /// In the latter case `tree` must already match the reconstructed shreds.
 ///
-/// Each new shred contains the Merkle root, its own path and the signature.
+/// Each new shred contains its own Merkle path.
 fn fill_missing_shreds(
     shreds: &mut [Option<ValidatedShred>; TOTAL_SHREDS],
     header: SliceHeader,
     raw_shreds: RawShreds,
     tree: &SliceMerkleTree,
-    slice_sig: Signature,
 ) {
     let root = tree.get_root();
     let num_data = raw_shreds.data.len();
-    assert_eq!(num_data + raw_shreds.coding.len(), TOTAL_SHREDS);
+    assert_eq!(
+        num_data.saturating_add(raw_shreds.coding.len()),
+        TOTAL_SHREDS
+    );
     let raw = raw_shreds.data.into_iter().chain(raw_shreds.coding);
     for ((index, data), shred) in raw.enumerate().zip(shreds.iter_mut()) {
         if shred.is_some() {
@@ -602,7 +593,6 @@ fn fill_missing_shreds(
         *shred = Some(ValidatedShred::new_validated(
             Shred {
                 payload_type,
-                slice_sig,
                 merkle_path: tree.create_proof(index),
             },
             root.clone(),
@@ -654,9 +644,8 @@ mod tests {
     /// any sufficient subset of shreds and not from an insufficient one.
     fn shredding_roundtrip<S: Shredder>() -> Result<()> {
         let mut shredder = S::default();
-        let sk = SecretKey::new(&mut rand::rng());
         let slice = create_slice_with_invalid_txs(S::MAX_DATA_SIZE);
-        let shreds = shredder.shred(&slice, &sk)?;
+        let shreds = shredder.shred(&slice)?;
         assert_eq!(shreds.len(), TOTAL_SHREDS);
 
         // restore from all shreds
@@ -708,9 +697,8 @@ mod tests {
     #[test]
     fn deshred_fills_missing_shreds() -> Result<()> {
         let mut shredder = RegularShredder::default();
-        let sk = SecretKey::new(&mut rand::rng());
         let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
-        let shreds = shredder.shred(&slice, &sk)?;
+        let shreds = shredder.shred(&slice)?;
 
         // restore in place from only the data shreds
         let mut input = into_array(&shreds[..DATA_SHREDS]);
@@ -721,7 +709,7 @@ mod tests {
             let reconstructed = reconstructed.as_ref().unwrap();
             assert_eq!(reconstructed.is_data(), original.is_data());
             assert_eq!(reconstructed.payload().data, original.payload().data);
-            assert_eq!(reconstructed.commitment(), original.commitment());
+            assert_eq!(reconstructed.key(), original.key());
         }
 
         // try to restore with too few shreds
@@ -731,7 +719,7 @@ mod tests {
 
         // an error should leave the input untouched
         let shred_fingerprint =
-            |s: &ValidatedShred| (s.is_data(), s.payload().data.clone(), s.commitment());
+            |s: &ValidatedShred| (s.is_data(), s.payload().data.clone(), s.key());
         for (new, old) in input.iter().zip(before.iter()) {
             let new = new.as_ref().map(shred_fingerprint);
             let old = old.as_ref().map(shred_fingerprint);
@@ -747,10 +735,9 @@ mod tests {
         let (header, _payload) = slice.deconstruct();
         // a single byte is too short to be a serialized `SlicePayload`
         // (which needs at least a parent tag plus an 8-byte length prefix)
-        let sk = SecretKey::new(&mut rand::rng());
         let mut coder = ReedSolomonCoder::new(TOTAL_SHREDS - DATA_SHREDS);
         let raw_shreds = coder.shred(&[0u8]).unwrap();
-        let shreds = data_and_coding_to_output_shreds(header, raw_shreds, &sk);
+        let shreds = data_and_coding_to_output_shreds(header, raw_shreds);
         // decoding it fails, but never panics
         let result = RegularShredder::default().deshred(&mut into_array(&shreds));
         assert_eq!(result.err(), Some(DeshredError::BadEncoding));
@@ -760,16 +747,15 @@ mod tests {
     fn deshred_rejects_tampered_coding_shreds() {
         let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
         let (header, payload) = slice.deconstruct();
-        let sk = SecretKey::new(&mut rand::rng());
 
-        // a malicious leader signs a Merkle tree over tampered coding shreds
+        // a malicious leader builds a Merkle tree over tampered coding shreds
         let mut coder = ReedSolomonCoder::new(TOTAL_SHREDS - DATA_SHREDS);
         let mut raw_shreds = coder.shred(&payload.to_bytes()).unwrap();
         raw_shreds.coding[0][0] ^= 0xFF;
-        let shreds = data_and_coding_to_output_shreds(header, raw_shreds, &sk);
+        let shreds = data_and_coding_to_output_shreds(header, raw_shreds);
 
         // reconstructing from the data shreds re-derives the correct coding
-        // shreds, exposing the mismatch with the signed Merkle root
+        // shreds, exposing the mismatch with the Merkle root
         let mut input = into_array(&shreds[..DATA_SHREDS]);
         let result = RegularShredder::default().deshred(&mut input);
         assert_eq!(result.err(), Some(DeshredError::InvalidMerkleTree));
@@ -784,10 +770,28 @@ mod tests {
     }
 
     #[test]
+    fn deshred_rejects_mixed_slices() {
+        // shreds of two different slices, at different positions, enough together
+        let mut shredder = RegularShredder::default();
+        let first = shredder
+            .shred(&create_slice_with_invalid_txs(MAX_DATA_PER_SLICE))
+            .unwrap();
+        let second = shredder
+            .shred(&create_slice_with_invalid_txs(MAX_DATA_PER_SLICE))
+            .unwrap();
+        let mixed = [
+            &first[..DATA_SHREDS / 2],
+            &second[DATA_SHREDS / 2..DATA_SHREDS],
+        ]
+        .concat();
+        let result = shredder.deshred(&mut into_array(&mixed));
+        assert_eq!(result.err(), Some(DeshredError::InvalidLayout));
+    }
+
+    #[test]
     fn deshred_rejects_wrong_shred_type_layout() {
-        let sk = SecretKey::new(&mut rand::rng());
         let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
-        let shreds = CodingOnlyShredder::default().shred(&slice, &sk).unwrap();
+        let shreds = CodingOnlyShredder::default().shred(&slice).unwrap();
 
         // `CodingOnlyShredder` outputs only coding shreds, but `RegularShredder`
         // expects data shreds in the first `DATA_SHREDS` positions
@@ -800,16 +804,15 @@ mod tests {
     fn deshred_rejects_oversized_shreds() {
         let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
         let (header, _payload) = slice.deconstruct();
-        let sk = SecretKey::new(&mut rand::rng());
 
-        // a malicious leader signs shreds larger than `MAX_DATA_PER_SHRED`
+        // a malicious leader makes shreds larger than `MAX_DATA_PER_SHRED`
         // (even size, so the Reed-Solomon decoder accepts it)
         let oversized = MAX_DATA_PER_SHRED + 2;
         let raw_shreds = RawShreds {
             data: vec![vec![0_u8; oversized]; DATA_SHREDS],
             coding: vec![vec![0_u8; oversized]; TOTAL_SHREDS - DATA_SHREDS],
         };
-        let shreds = data_and_coding_to_output_shreds(header, raw_shreds, &sk);
+        let shreds = data_and_coding_to_output_shreds(header, raw_shreds);
 
         let mut input = into_array(&shreds[..DATA_SHREDS]);
         let result = RegularShredder::default().deshred(&mut input);
@@ -822,10 +825,9 @@ mod tests {
     /// limit is below [`MAX_DATA_PER_SLICE`]; using `S::MAX_DATA_SIZE` exercises
     /// each shredder right at its own boundary.
     fn shred_rejects_oversized<S: Shredder>() {
-        let sk = SecretKey::new(&mut rand::rng());
         // one byte more than fits into this shredder's slice
         let slice = create_slice_with_invalid_txs(S::MAX_DATA_SIZE + 1);
-        let result = S::default().shred(&slice, &sk);
+        let result = S::default().shred(&slice);
         assert_eq!(result.err(), Some(ShredError::TooMuchData));
     }
 
@@ -846,7 +848,6 @@ mod tests {
     /// truncated to `S::DATA_OUTPUT_SHREDS` (PETS drops the one carrying the key).
     fn deshred_rejects_short_payload<S: Shredder>() {
         let (header, _payload) = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE).deconstruct();
-        let sk = SecretKey::new(&mut rand::rng());
 
         // a malicious leader crafts shreds whose reconstructed payload is too
         // short to contain the encryption key expected at the end
@@ -856,7 +857,7 @@ mod tests {
         let mut raw_shreds = coder.shred(&short_payload).unwrap();
         // keep only the data shreds this shredder outputs (PETS drops the key shred)
         raw_shreds.data.truncate(S::DATA_OUTPUT_SHREDS);
-        let shreds = data_and_coding_to_output_shreds(header, raw_shreds, &sk);
+        let shreds = data_and_coding_to_output_shreds(header, raw_shreds);
 
         let result = S::default().deshred(&mut into_array(&shreds));
         assert_eq!(result.err(), Some(DeshredError::BadEncoding));

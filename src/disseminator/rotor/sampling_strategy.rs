@@ -39,6 +39,11 @@
 //!
 //! [`sample_quorum`]: QuorumSamplingStrategy::sample_quorum
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "operates on the local validator set, never on peer input"
+)]
+
 use parking_lot::Mutex;
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::*;
@@ -162,6 +167,7 @@ pub struct UniformSampler {
 }
 
 impl UniformSampler {
+    /// Creates a sampler that picks among the given validators uniformly at random.
     pub const fn new(validators: Vec<ValidatorInfo>) -> Self {
         Self { validators }
     }
@@ -190,6 +196,10 @@ pub struct StakeWeightedSampler {
 
 impl StakeWeightedSampler {
     /// Creates a new `StakeWeightedSampler` instance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `validators` is empty or all of them have zero stake.
     pub fn new(validators: Vec<ValidatorInfo>) -> Self {
         let stakes = validators.iter().map(|v| v.stake.inner());
         let stake_index =
@@ -428,7 +438,9 @@ impl Clone for DecayingAcceptanceSampler {
 #[derive(Clone)]
 pub struct PartitionSampler {
     bins: Vec<WeightedIndex<u64>>,
+    /// Validators in each bin.
     pub bin_validators: Vec<Vec<ValidatorIndex>>,
+    /// Stake of each validator in each bin, in the order of [`Self::bin_validators`].
     pub bin_stakes: Vec<Vec<Stake>>,
 }
 
@@ -437,6 +449,10 @@ impl PartitionSampler {
     ///
     /// Partitions the given validators into `num_bins` bins of equal stake.
     /// Partitioning is done randomly by splitting a randomly permuted list of nodes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a bin ends up with only zero-stake validators.
     pub fn new(validators: Vec<ValidatorInfo>, num_bins: usize) -> Self {
         if num_bins == 0 {
             return Self {
@@ -519,6 +535,7 @@ impl QuorumSamplingStrategy for PartitionSampler {
 /// See also: <https://dl.acm.org/doi/pdf/10.1145/3576915.3623194>
 pub struct FaitAccompli1Sampler<F: QuorumSamplingStrategy> {
     required_samples: Vec<ValidatorIndex>,
+    /// Sampler for the samples beyond the required ones, over the remaining stake.
     pub fallback_sampler: F,
     k: usize,
 }

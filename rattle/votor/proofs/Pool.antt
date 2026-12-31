@@ -1,0 +1,211 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `handle_pool_event`: a fallback vote is cast while its slot's window isn't yet marked bad, so
+-- the slot is excused until the window is skipped and marked.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Pool ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.votor.crate.needs use
+    impl-VotorCore-handle_pool_event-cast-in-Approve-requires-goal,
+    impl-VotorCore-handle_pool_event-cast-in-SafeToSkip-requires-goal,
+    impl-VotorCore-handle_pool_event-cast-requires-goal,
+    impl-VotorCore-handle_pool_event-check_pending_blocks-requires-clause-inv-goal,
+    impl-VotorCore-handle_pool_event-returns-goal,
+    impl-VotorCore-handle_pool_event-try_skip_window-in-SafeToSkip-requires-clause-inv-goal,
+    impl-VotorCore-handle_pool_event-try_skip_window-requires-clause-inv-goal
+from Rattle.std.specs.Collections.BTree use entries
+from Rattle.votor.crate.proofs.Ready use listed_altered
+from Rattle.votor.crate.proofs.Steps use change_slot
+from Rattle.votor.specs use
+    Heeds, Inv, Kept, Lent, PoolArrived, at, excuse, listed, pool_excuse, unexcused, view
+from Rattle.votor.types use PoolEvent, SafeToNotar, SafeToSkip, ParentReady, SlotState, VotorCore
+from RattleGenerated.Prelude use ◌∷◌
+from std.Logic use ◌⊎◌
+from RattleOwnership.References use MutValue
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from votor_logic.History use
+    History, Intent, allowed, approve, cast, final_is, first_round_is, notar_fallback, skip_fallback
+from votor_logic.State use
+    allowed_approve, allowed_notar_fallback, allowed_skip_fallback, change_bad, change_ready, eqb_sym_false, inv_at,
+    inv_fallback, inv_misses, misses_approve, slot_of, valid_cast
+
+-- A fallback vote, with its slot excused.
+fallback_inv : (c : VotorCore) (h : History) (s : ℕ) (i : Intent) (r : Bool)
+    → Inv c h unexcused
+    → allowed h i ≡ true
+    → slot_of i ≡ s
+    → first_round_is s i ≡ false
+    → final_is s i ≡ false
+    → Inv c (cast i r ∷ h) (excuse s)
+fallback_inv c h s i r inv a at nf nfin =
+    inv_fallback (view c) h s i r inv (valid_cast h i r inv.valid_history a) at nf nfin
+
+-- Once the window is marked bad, the excuse is over.
+bad_inv : (c c' : VotorCore) (h : History) (s : ℕ) (lent : MutValue SlotState)
+    → Inv c h (excuse s)
+    → Lent c c' s lent
+    → Kept c s
+    → votor_logic.State.Change h (excuse s) unexcused s
+        (Rattle.votor.specs.slot_view lent.old) (Rattle.votor.specs.slot_view lent.new)
+    → Inv c' h unexcused
+bad_inv c c' h s lent i l k ch = change_slot c c' h (excuse s) unexcused s lent i l k (λ t q. eqb_sym_false t s q) ch
+
+heeds_at : (c : VotorCore) (ev ev' : PoolEvent) → ev ≡ ev' → Heeds c ev → Heeds c ev'
+heeds_at c ev ev' is h = subst (λ e. Heeds c e) is h
+
+arrived_at : (h : History) (ev ev' : PoolEvent) → ev ≡ ev' → PoolArrived h ev → PoolArrived h ev'
+arrived_at h ev ev' is a = subst (λ e. PoolArrived h e) is a
+
+pub impl-VotorCore-handle_pool_event-cast-requires {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-cast-requires-goal {𝓁}
+impl-VotorCore-handle_pool_event-cast-requires generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let b = known.in-SafeToNotar.field-0 in
+    let heeds = heeds_at c _ _ known.in-SafeToNotar.is
+      (known.should_ignore_pool_event.ensures.value known.if-should_ignore_pool_event.is) in
+    allowed_notar_fallback h unexcused b.slot b.hash (at c b.slot)
+      (inv_at (view c) h unexcused b.slot known.requires.inv (λ none. heeds.0))
+      (arrived_at h _ _ known.in-SafeToNotar.is known.requires.arrived) heeds.1
+
+pub impl-VotorCore-handle_pool_event-try_skip_window-requires-clause-inv {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-try_skip_window-requires-clause-inv-goal {𝓁}
+unfolding first_round_is final_is
+impl-VotorCore-handle_pool_event-try_skip_window-requires-clause-inv generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let b = known.in-SafeToNotar.field-0 in
+    let heeds = heeds_at c _ _ known.in-SafeToNotar.is
+      (known.should_ignore_pool_event.ensures.value known.if-should_ignore_pool_event.is) in
+    let a : allowed h (notar_fallback b.slot b.hash) ≡ true =
+      allowed_notar_fallback h unexcused b.slot b.hash (at c b.slot)
+        (inv_at (view c) h unexcused b.slot known.requires.inv (λ none. heeds.0))
+        (arrived_at h _ _ known.in-SafeToNotar.is known.requires.arrived) heeds.1 in
+    subst (λ ev. Inv c (generics.F-Effects.history known.borrow-cast.new) (pool_excuse ev)) (sym known.in-SafeToNotar.is)
+      (rw known.cast.ensures.value
+        (fallback_inv c h b.slot (notar_fallback b.slot b.hash) known.cast.result known.requires.inv a refl refl refl))
+
+pub impl-VotorCore-handle_pool_event-cast-in-SafeToSkip-requires {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-cast-in-SafeToSkip-requires-goal {𝓁}
+impl-VotorCore-handle_pool_event-cast-in-SafeToSkip-requires generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let s = known.in-SafeToSkip.field-0 in
+    let heeds = heeds_at c _ _ known.in-SafeToSkip.is
+      (known.should_ignore_pool_event.ensures.value known.if-should_ignore_pool_event.is) in
+    allowed_skip_fallback h unexcused s (at c s) (inv_at (view c) h unexcused s known.requires.inv (λ none. heeds.0))
+      (arrived_at h _ _ known.in-SafeToSkip.is known.requires.arrived) heeds.1
+
+pub impl-VotorCore-handle_pool_event-try_skip_window-in-SafeToSkip-requires-clause-inv {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-try_skip_window-in-SafeToSkip-requires-clause-inv-goal {𝓁}
+unfolding first_round_is final_is
+impl-VotorCore-handle_pool_event-try_skip_window-in-SafeToSkip-requires-clause-inv generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let s = known.in-SafeToSkip.field-0 in
+    let heeds = heeds_at c _ _ known.in-SafeToSkip.is
+      (known.should_ignore_pool_event.ensures.value known.if-should_ignore_pool_event.is) in
+    let a : allowed h (skip_fallback s) ≡ true =
+      allowed_skip_fallback h unexcused s (at c s) (inv_at (view c) h unexcused s known.requires.inv (λ none. heeds.0))
+        (arrived_at h _ _ known.in-SafeToSkip.is known.requires.arrived) heeds.1 in
+    subst (λ ev. Inv c (generics.F-Effects.history known.borrow-cast-in-SafeToSkip.new) (pool_excuse ev))
+      (sym known.in-SafeToSkip.is)
+      (rw known.cast-in-SafeToSkip.ensures.value
+        (fallback_inv c h s (skip_fallback s) known.cast-in-SafeToSkip.result known.requires.inv a refl refl refl))
+
+pub impl-VotorCore-handle_pool_event-cast-in-Approve-requires {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-cast-in-Approve-requires-goal {𝓁}
+impl-VotorCore-handle_pool_event-cast-in-Approve-requires generics known =
+    allowed_approve (generics.F-Effects.history known.args.fx.old) known.in-Approve.field-0
+
+pub impl-VotorCore-handle_pool_event-check_pending_blocks-requires-clause-inv {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-check_pending_blocks-requires-clause-inv-goal {𝓁}
+impl-VotorCore-handle_pool_event-check_pending_blocks-requires-clause-inv generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let s = known.in-ParentReady.slot in
+    let p = known.in-ParentReady.parent in
+    let heeds = heeds_at c _ _ known.in-ParentReady.is
+      (known.should_ignore_pool_event.ensures.value known.if-should_ignore_pool_event.is) in
+    let alt = known.insert.ensures.value.1.1 in
+    let ready : (ps pb : ℕ)
+        → listed ps pb (entries known.borrow-insert.new) ≡ true
+        → (listed ps pb (entries known.state_mut.result.old.parents_ready) ≡ true) ⊎ ((ps ≡ p.slot) × (pb ≡ p.hash)) =
+      λ ps pb e. listed_altered _ p tt ps pb _ (subst (λ l. listed ps pb l ≡ true) alt e) in
+    change_slot c known.borrow-state_mut.new h unexcused unexcused s known.state_mut.result known.requires.inv
+      known.state_mut.ensures.value (λ none. heeds.0) (λ t q. refl)
+      (rw known.end-value
+        (change_ready h unexcused s p.slot p.hash _ _ (arrived_at h _ _ known.in-ParentReady.is known.requires.arrived)
+          refl refl refl refl ready refl refl))
+
+pub impl-VotorCore-handle_pool_event-returns {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-handle_pool_event-returns-goal {𝓁}
+impl-VotorCore-handle_pool_event-returns generics known =
+    let c = known.args.self.old in
+    let h = generics.F-Effects.history known.args.fx.old in
+    let heeds = known.should_ignore_pool_event.ensures.value known.if-should_ignore_pool_event.is in
+    elim known.match-event.branch [
+      inl way ↦ rw way.set_timeouts.ensures.value way.check_pending_blocks.ensures.value
+    | inr way ↦
+        elim way [
+          inl way ↦
+            let b = way.in-SafeToNotar.field-0 in
+            let c2 = way.borrow-try_skip_window-in-SafeToNotar.new in
+            let h2 = generics.F-Effects.history known.args.fx.new in
+            let heeds' = heeds_at c _ _ way.in-SafeToNotar.is heeds in
+            bad_inv c2 known.args.self.new h2 b.slot way.state_mut-in-SafeToNotar.result
+              (subst (λ ev. Inv c2 h2 (pool_excuse ev)) way.in-SafeToNotar.is way.try_skip_window.ensures.value)
+              way.state_mut-in-SafeToNotar.ensures.value
+              (λ none. rw way.try_skip_window.ensures.final_slot heeds'.0)
+              (rw way.end-value
+                (change_bad h2 (excuse b.slot) unexcused b.slot _ _ refl refl refl refl (λ ps pb. refl) refl refl))
+        | inr way ↦
+            elim way [
+              inl way ↦
+                let s = way.in-SafeToSkip.field-0 in
+                let c2 = way.borrow-try_skip_window-in-SafeToSkip-2.new in
+                let h2 = generics.F-Effects.history known.args.fx.new in
+                let heeds' = heeds_at c _ _ way.in-SafeToSkip.is heeds in
+                bad_inv c2 known.args.self.new h2 s way.state_mut-in-SafeToSkip.result
+                  (subst (λ ev. Inv c2 h2 (pool_excuse ev)) way.in-SafeToSkip.is
+                    way.try_skip_window-in-SafeToSkip.ensures.value)
+                  way.state_mut-in-SafeToSkip.ensures.value
+                  (λ none. rw way.try_skip_window-in-SafeToSkip.ensures.final_slot heeds'.0)
+                  (rw way.end-value
+                    (change_bad h2 (excuse s) unexcused s _ _ refl refl refl refl (λ ps pb. refl) refl refl))
+            | inr way ↦
+                elim way [
+                  inl way ↦ way.handle_weak_cert.ensures.value
+                | inr way ↦
+                    elim way [
+                      inl way ↦
+                        let s = way.in-Approve.field-0 in
+                        let r = way.cast-in-Approve.result in
+                        rw (way.end-self, way.cast-in-Approve.ensures.value)
+                          (inv_misses (view c) h (cast (approve s) r) unexcused known.requires.inv
+                            (valid_cast h (approve s) r known.requires.inv.valid_history (allowed_approve h s))
+                            (λ t. misses_approve t s r))
+                    | inr way ↦ rw (way.end-self, way.end-fx) known.requires.inv
+                    ]
+                ]
+            ]
+        ]
+    ]

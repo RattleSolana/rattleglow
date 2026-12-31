@@ -23,6 +23,11 @@
 //! [`begin_block`]: super::ExecutionEngine::begin_block
 //! [`finalize`]: super::ExecutionEngine::finalize
 
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "placeholder execution state; depths and lengths are bounded by the key size"
+)]
+
 use std::mem;
 use std::sync::Arc;
 

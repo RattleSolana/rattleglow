@@ -1,0 +1,117 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `state_mut` and `prune`: what they do to the map of slots.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Slots ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.std.specs.Collections.BTree use Lends, entries, is_some, lookup
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-replaced
+from Rattle.votor.crate.needs use
+    impl-VotorCore-prune-returns-goal, impl-VotorCore-state_mut-returns-goal,
+    impl-VotorCore-state_mut-unwrap-allowed-goal
+from Rattle.votor.crate.proofs.Maps use
+    cond_twice, eqb_same, is_some_false, lookup_not_below, nat_is_eq, some_inj
+from native.Bool use eqb
+from std.Option use none
+from std.Bool use cond, false≢true
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub impl-VotorCore-prune-returns {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-prune-returns-goal {𝓁}
+impl-VotorCore-prune-returns known =
+    rw known.end-self
+      (refl, λ t.
+        rw (known.split_off-slots.ensures.moved, known.first_unpruned_slot-first.ensures.value)
+          (lookup_not_below _ t _))
+
+pub impl-VotorCore-state_mut-returns {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-state_mut-returns-goal {𝓁}
+impl-VotorCore-state_mut-returns known =
+    let s = known.args.slot in
+    let lent = known.unwrap.result in
+    let mid = known.if-not-contains_key.self-slots in
+    let lends : Lends nat_cmp mid known.borrow-get_mut.new (nat_cmp s) (some lent) =
+      subst (Lends nat_cmp mid known.borrow-get_mut.new (nat_cmp s)) known.unwrap.ensures.value
+        known.get_mut.ensures.value in
+    let found : lookup (nat_cmp s) (entries mid) ≡ some lent.old = lends.0 in
+    let after : (t : _)
+        → lookup (nat_cmp t) (entries known.borrow-get_mut.new)
+          ≡ cond (is_eq (nat_cmp t s)) (some lent.new) (lookup (nat_cmp t) (entries mid)) =
+      λ t. ap (lookup (nat_cmp t)) lends.1.1
+        ∙ lookup-replaced nat_total s lent.old lent.new t (entries mid) lends.1.0.0.ascends found in
+    elim known.if-not-contains_key.branch [
+      inl way ↦
+        let n = way.new.result in
+        let alt = way.insert.ensures.value.1 in
+        let ins_at : (t : _)
+            → lookup (nat_cmp t) (entries mid)
+              ≡ cond (eqb t s) (some n) (lookup (nat_cmp t) (entries known.args.self.old.slots)) =
+          λ t. rw (way.self-slots-is, sym (nat_is_eq t s))
+            (ap (lookup (nat_cmp t)) alt.1
+              ∙ lookup-inserted nat_total s n t (entries known.args.self.old.slots) alt.0.0.ascends) in
+        let is_n : lent.old ≡ n =
+          some_inj lent.old n (sym found ∙ ins_at s ∙ rw (eqb_same s) refl) in
+        let none_before : lookup (nat_cmp s) (entries known.args.self.old.slots) ≡ none =
+          is_some_false _ (sym known.contains_key.ensures.value ∙ way.if-not-contains_key.is) in
+        rw known.end-self
+          (refl,
+            rw (is_n, none_before) way.new.ensures.value,
+            λ t.
+              let a : lookup (nat_cmp t) (entries known.borrow-get_mut.new)
+                  ≡ cond (eqb t s) (some lent.new) (lookup (nat_cmp t) (entries mid)) =
+                rw (sym (nat_is_eq t s)) (after t) in
+              let b : cond (eqb t s) (some lent.new) (lookup (nat_cmp t) (entries mid))
+                  ≡ cond (eqb t s) (some lent.new)
+                      (lookup (nat_cmp t) (entries known.args.self.old.slots)) =
+                rw (ins_at t)
+                  (cond_twice (eqb t s) (some lent.new) (some n)
+                    (lookup (nat_cmp t) (entries known.args.self.old.slots))) in
+              a ∙ b)
+    | inr way ↦
+        let found_old : lookup (nat_cmp s) (entries known.args.self.old.slots) ≡ some lent.old =
+          rw (sym way.self-slots-is) found in
+        rw known.end-self
+          (refl, rw found_old refl,
+            λ t. rw (sym (nat_is_eq t s), sym way.self-slots-is) (after t))
+    ]
+
+-- `state_mut` finds the slot it lends: it was there, or it has just been inserted.
+pub impl-VotorCore-state_mut-unwrap-allowed {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-state_mut-unwrap-allowed-goal {𝓁}
+impl-VotorCore-state_mut-unwrap-allowed known is_none =
+    let s = known.args.slot in
+    let mid = known.if-not-contains_key.self-slots in
+    let lends : Lends nat_cmp mid known.borrow-get_mut.new (nat_cmp s) none =
+      subst (Lends nat_cmp mid known.borrow-get_mut.new (nat_cmp s)) is_none
+        known.get_mut.ensures.value in
+    let missing : lookup (nat_cmp s) (entries mid) ≡ none = lends.0 in
+    elim known.if-not-contains_key.branch [
+      inl way ↦
+        let n = way.new.result in
+        let alt = way.insert.ensures.value.1 in
+        let ins_at : lookup (nat_cmp s) (entries mid)
+            ≡ cond (eqb s s) (some n) (lookup (nat_cmp s) (entries known.args.self.old.slots)) =
+          rw (way.self-slots-is, sym (nat_is_eq s s))
+            (ap (lookup (nat_cmp s)) alt.1
+              ∙ lookup-inserted nat_total s n s (entries known.args.self.old.slots) alt.0.0.ascends) in
+        let here : lookup (nat_cmp s) (entries mid) ≡ some n = ins_at ∙ rw (eqb_same s) refl in
+        absurd (false≢true (sym (ap is_some (sym here ∙ missing))))
+    | inr way ↦
+        let missing_old : lookup (nat_cmp s) (entries known.args.self.old.slots) ≡ none =
+          rw (sym way.self-slots-is) missing in
+        absurd
+          (false≢true
+            (sym (ap is_some missing_old)
+              ∙ (sym known.contains_key.ensures.value ∙ way.if-not-contains_key.is)))
+    ]

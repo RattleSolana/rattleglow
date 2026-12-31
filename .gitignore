@@ -26,3 +26,10 @@ tarpaulin-report.html
 !.claude/skills/
 !.claude/hooks/
 !.claude/output-styles/
+
+# Rattle checkout that `just proofs` fetches for its AnTT checker
+/.antt
+testnet/results/
+
+# The Rattle checkout that rattle/votor builds with.
+/.rattle

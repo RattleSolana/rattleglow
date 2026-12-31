@@ -1,0 +1,495 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Step 4 of the Rattle plan (docs/phase3.md): a validator whose votes are those of the Rattle
+-- votor meets the votor fields of `Run`. Every handler of the Rattle crate keeps
+-- `valid (history fx)`, so each correct node's history is valid. This file builds a `Run`
+-- from such histories and the rest of an execution, so `safety` holds of it.
+--
+-- Blocks are numbers in `Run` and pairs of a slot and a hash in a history. A history names
+-- block `b` by the hash `b`: hashes are only compared for equality, so the block's own number
+-- will do. Which events a history may receive, and what they mean in `Run`'s terms, are the
+-- blockstore's and the pool's part: they are the fields of `Votors` below, and stay
+-- hypotheses.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from quantumglow.Certs use Execution
+use quantumglow.Safety as q
+from quantumglow.Stake use In, stake_of, total
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from votor_logic.Fallbacks use notar_fallback_safe, skip_fallback_safe
+use votor_logic.Final as fin
+use votor_logic.FirstRound as fr
+from votor_logic.FirstRound use
+    and_true, first_vote, intent_vote, notar_first, prefer, skip_first, step_vote
+from votor_logic.History use
+    History, Step, any, approve, block_is, cast, fallback_is, final, final_is, notar, notar_cert_is,
+    notar_fallback, notar_fallback_is, notar_is, parent_ready_is, received, received_is,
+    safe_to_notar_is, safe_to_skip_is, signed_is, skip, skip_fallback, skip_fallback_is, skip_is,
+    valid, window
+use votor_logic.Parents as parents
+from votor_logic.Parents use notar_parent
+from votor_logic.State use any_imp
+
+-- ---- First-round votes
+
+-- The same vote, as `Run` writes it.
+abbrev pub vote_of : fr.Vote → q.Vote
+vote_of fr.abstains = q.abstains
+vote_of fr.skips = q.skips
+vote_of (fr.notarizes b) = q.notarizes b
+
+eqb_same : (x : ℕ) → eqb x x ≡ true
+eqb_same x = (eqb-eq-true_iff x x).1 refl
+
+abbrev notarized_of : fr.Vote → ℕ → ℕ
+notarized_of (fr.notarizes b) d = b
+notarized_of _ d = d
+
+abbrev is_notarizes : fr.Vote → Bool
+is_notarizes (fr.notarizes b) = true
+is_notarizes _ = false
+
+abbrev is_skips : fr.Vote → Bool
+is_skips fr.skips = true
+is_skips _ = false
+
+-- A step whose vote of `s` notarizes `b` is a signed notarization of `b` in `s`.
+step_notar :
+    (s b : ℕ) (x : Step) → step_vote s x ≡ fr.notarizes b → signed_is (notar_is s b) x ≡ true
+unfolding step_vote intent_vote signed_is notar_is
+step_notar s b (received ev) e = absurd (false≢true (ap is_notarizes e))
+step_notar s b (cast i false) e = absurd (false≢true (ap is_notarizes e))
+step_notar s b (cast (notar s' b') true) e = by (eqb s s') refl
+  where
+    at : (c : Bool) → eqb s s' ≡ c → cond c (fr.notarizes b') fr.abstains ≡ fr.notarizes b
+    at c p = subst (λ c'. cond c' (fr.notarizes b') fr.abstains ≡ fr.notarizes b) p e
+
+    by : (c : Bool) → eqb s s' ≡ c → (eqb s s' && eqb b b') ≡ true
+    by true p =
+        let same : b' ≡ b = ap (λ v. notarized_of v b') (at true p) in
+        rw (p, sym same, eqb_same b') refl
+    by false p = absurd (false≢true (ap is_notarizes (at false p)))
+step_notar s b (cast (skip s') true) e = by (eqb s s') refl
+  where
+    at : (c : Bool) → eqb s s' ≡ c → cond c fr.skips fr.abstains ≡ fr.notarizes b
+    at c p = subst (λ c'. cond c' fr.skips fr.abstains ≡ fr.notarizes b) p e
+
+    by : (c : Bool) → eqb s s' ≡ c → false ≡ true
+    by true p = absurd (false≢true (ap is_notarizes (at true p)))
+    by false p = absurd (false≢true (ap is_notarizes (at false p)))
+step_notar s b (cast (final s') true) e = absurd (false≢true (ap is_notarizes e))
+step_notar s b (cast (notar_fallback s' b') true) e = absurd (false≢true (ap is_notarizes e))
+step_notar s b (cast (skip_fallback s') true) e = absurd (false≢true (ap is_notarizes e))
+step_notar s b (cast (approve s') true) e = absurd (false≢true (ap is_notarizes e))
+
+-- A step whose vote of `s` skips is a signed skip vote in `s`.
+step_skip : (s : ℕ) (x : Step) → step_vote s x ≡ fr.skips → signed_is (skip_is s) x ≡ true
+unfolding step_vote intent_vote signed_is skip_is
+step_skip s (received ev) e = absurd (false≢true (ap is_skips e))
+step_skip s (cast i false) e = absurd (false≢true (ap is_skips e))
+step_skip s (cast (notar s' b') true) e = by (eqb s s') refl
+  where
+    at : (c : Bool) → eqb s s' ≡ c → cond c (fr.notarizes b') fr.abstains ≡ fr.skips
+    at c p = subst (λ c'. cond c' (fr.notarizes b') fr.abstains ≡ fr.skips) p e
+
+    by : (c : Bool) → eqb s s' ≡ c → false ≡ true
+    by true p = absurd (false≢true (ap is_skips (at true p)))
+    by false p = absurd (false≢true (ap is_skips (at false p)))
+step_skip s (cast (skip s') true) e = by (eqb s s') refl
+  where
+    at : (c : Bool) → eqb s s' ≡ c → cond c fr.skips fr.abstains ≡ fr.skips
+    at c p = subst (λ c'. cond c' fr.skips fr.abstains ≡ fr.skips) p e
+
+    by : (c : Bool) → eqb s s' ≡ c → eqb s s' ≡ true
+    by true p = p
+    by false p = absurd (false≢true (ap is_skips (at false p)))
+step_skip s (cast (final s') true) e = absurd (false≢true (ap is_skips e))
+step_skip s (cast (notar_fallback s' b') true) e = absurd (false≢true (ap is_skips e))
+step_skip s (cast (skip_fallback s') true) e = absurd (false≢true (ap is_skips e))
+step_skip s (cast (approve s') true) e = absurd (false≢true (ap is_skips e))
+
+or_left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_left a b e = rw e refl
+
+or_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_right true b e = refl
+or_right false b e = e
+
+-- A history whose first-round vote of `s` notarizes `b` signed that notarization.
+pub first_notar_signed : (h : History) (s b : ℕ)
+    → first_vote h s ≡ fr.notarizes b
+    → any (signed_is (notar_is s b)) h ≡ true
+unfolding first_vote any prefer
+first_notar_signed [] s b e = absurd (false≢true (ap is_notarizes e))
+first_notar_signed (x ∷ h) s b e = by (first_vote h s) refl (first_notar_signed h s b)
+  where
+    by : (v : fr.Vote)
+        → first_vote h s ≡ v
+        → (first_vote h s ≡ fr.notarizes b → any (signed_is (notar_is s b)) h ≡ true)
+        → (signed_is (notar_is s b) x || any (signed_is (notar_is s b)) h) ≡ true
+    by fr.abstains p rec =
+        or_left _ _ (step_notar s b x (subst (λ v. prefer v (step_vote s x) ≡ fr.notarizes b) p e))
+    by fr.skips p rec = absurd (false≢true
+          (ap is_notarizes (subst (λ v. prefer v (step_vote s x) ≡ fr.notarizes b) p e)))
+    by (fr.notarizes b') p rec =
+        let same : fr.notarizes b' ≡ fr.notarizes b =
+          subst (λ v. prefer v (step_vote s x) ≡ fr.notarizes b) p e in
+        or_right _ _ (rec (p ∙ same))
+
+-- A history whose first-round vote of `s` skips signed that skip vote.
+pub first_skip_signed :
+    (h : History) (s : ℕ) → first_vote h s ≡ fr.skips → any (signed_is (skip_is s)) h ≡ true
+unfolding first_vote any prefer
+first_skip_signed [] s e = absurd (false≢true (ap is_skips e))
+first_skip_signed (x ∷ h) s e = by (first_vote h s) refl (first_skip_signed h s)
+  where
+    by : (v : fr.Vote)
+        → first_vote h s ≡ v
+        → (first_vote h s ≡ fr.skips → any (signed_is (skip_is s)) h ≡ true)
+        → (signed_is (skip_is s) x || any (signed_is (skip_is s)) h) ≡ true
+    by fr.abstains p rec =
+        or_left _ _ (step_skip s x (subst (λ v. prefer v (step_vote s x) ≡ fr.skips) p e))
+    by fr.skips p rec = or_right _ _ (rec p)
+    by (fr.notarizes b') p rec =
+        absurd (false≢true (ap is_skips (subst (λ v. prefer v (step_vote s x) ≡ fr.skips) p e)))
+
+-- Lemma 22, as `notar_signed` states it: in a valid history, a notarization of `b` in `s` is
+-- signed just when the first-round vote of `s` notarizes `b`.
+pub notar_signed_eq : (h : History) (s b : ℕ)
+    → valid h ≡ true
+    → any (signed_is (notar_is s b)) h ≡ q.is_notar b (vote_of (first_vote h s))
+notar_signed_eq h s b v = by (any (signed_is (notar_is s b)) h) refl
+  where
+    by : (c : Bool)
+        → any (signed_is (notar_is s b)) h ≡ c
+        → any (signed_is (notar_is s b)) h ≡ q.is_notar b (vote_of (first_vote h s))
+    by true e = rw (e, notar_first h s b v e) (sym (eqb_same b))
+    by false e = rw e (other (first_vote h s) refl)
+      where
+        other : (w : fr.Vote) → first_vote h s ≡ w → false ≡ q.is_notar b (vote_of (first_vote h s))
+        other fr.abstains p = rw p refl
+        other fr.skips p = rw p refl
+        other (fr.notarizes b') p = rw p (same (eqb b' b) refl)
+          where
+            same : (c : Bool) → eqb b' b ≡ c → false ≡ eqb b' b
+            same true r = absurd (false≢true (
+                  sym e
+                  ∙ first_notar_signed h s b (p ∙ ap fr.notarizes ((eqb-eq-true_iff b' b).0 r))))
+            same false r = sym r
+
+-- The same for skip votes, as `skip_signed` states it.
+pub skip_signed_eq : (h : History) (s : ℕ)
+    → valid h ≡ true
+    → any (signed_is (skip_is s)) h ≡ q.is_skip (vote_of (first_vote h s))
+skip_signed_eq h s v = by (any (signed_is (skip_is s)) h) refl
+  where
+    by : (c : Bool)
+        → any (signed_is (skip_is s)) h ≡ c
+        → any (signed_is (skip_is s)) h ≡ q.is_skip (vote_of (first_vote h s))
+    by true e = rw (e, skip_first h s v e) refl
+    by false e = rw e (other (first_vote h s) refl)
+      where
+        other : (w : fr.Vote) → first_vote h s ≡ w → false ≡ q.is_skip (vote_of (first_vote h s))
+        other fr.abstains p = rw p refl
+        other fr.skips p = absurd (false≢true (sym e ∙ first_skip_signed h s p))
+        other (fr.notarizes b') p = rw p refl
+
+-- ---- Leader windows
+
+-- With windows of `window` slots, `Run`'s first slot of a window is the votor's.
+pub first_slot_same : (s : ℕ) → q.first_slot (λ t. t / window) s ≡ votor_logic.History.first_slot s
+unfolding q.first_slot
+first_slot_same s =
+    by (eqb (s % window) 0) refl (eqb s 0) refl (ltb ((s - 1) / window) (s / window)) refl
+  where
+    by : (a : Bool)
+        → eqb (s % window) 0 ≡ a
+        → (z : Bool) → eqb s 0 ≡ z
+        → (l : Bool) → ltb ((s - 1) / window) (s / window) ≡ l
+        → (eqb s 0 || ltb ((s - 1) / window) (s / window)) ≡ eqb (s % window) 0
+    by a pa true pz l pl =
+        rw (pz, (eqb-eq-true_iff (s % window) 0).1 let z = (eqb-eq-true_iff s 0).0 pz in omega) refl
+    by true pa false pz true pl = rw (pz, pl, pa) refl
+    by true pa false pz false pl =
+        let m : s % window ≡ 0 = (eqb-eq-true_iff (s % window) 0).0 pa in
+        let nz : s ≡ 0 → ⊥ = λ e. false≢true (sym pz ∙ (eqb-eq-true_iff s 0).1 e) in
+        absurd (false≢true
+          (sym pl ∙ (ltb-eq-true_iff ((s - 1) / window) (s / window)).1 (by_nz nz m)))
+      where
+        by_nz : (s ≡ 0 → ⊥) → s % window ≡ 0 → (s - 1) / window < s / window
+        by_nz nz m = omega nz
+    by false pa false pz true pl =
+        let lt : (s - 1) / window < s / window =
+          (ltb-eq-true_iff ((s - 1) / window) (s / window)).0 pl in
+        let nz : s ≡ 0 → ⊥ = λ e. false≢true (sym pz ∙ (eqb-eq-true_iff s 0).1 e) in
+        absurd (false≢true (sym pa ∙ (eqb-eq-true_iff (s % window) 0).1 (by_lt nz lt)))
+      where
+        by_lt : (s ≡ 0 → ⊥) → (s - 1) / window < s / window → s % window ≡ 0
+        by_lt nz lt = omega nz
+    by false pa false pz false pl = rw (pz, pl, pa) refl
+
+-- `Run`'s first slots, given that windows have `window` slots.
+pub first_slot_win : (win : ℕ → ℕ)
+    → ((t : ℕ) → win t ≡ t / window)
+    → (s : ℕ) → q.first_slot win s ≡ votor_logic.History.first_slot s
+unfolding q.first_slot
+first_slot_win win w s = rw (w (s - 1), w s) (first_slot_same s)
+
+-- ---- Fallback votes
+
+-- A signed notar-fallback or skip-fallback vote in `s` is a fallback vote in `s`.
+nf_fallback : (s b : ℕ) (x : Step)
+    → signed_is (notar_fallback_is s b) x ≡ true
+    → signed_is (fallback_is s) x ≡ true
+unfolding signed_is notar_fallback_is fallback_is
+nf_fallback s b (received ev) e = absurd (false≢true e)
+nf_fallback s b (cast i false) e = absurd (false≢true e)
+nf_fallback s b (cast (notar s' b') true) e = absurd (false≢true e)
+nf_fallback s b (cast (skip s') true) e = absurd (false≢true e)
+nf_fallback s b (cast (final s') true) e = absurd (false≢true e)
+nf_fallback s b (cast (notar_fallback s' b') true) e = (and_true _ _ e).0
+nf_fallback s b (cast (skip_fallback s') true) e = absurd (false≢true e)
+nf_fallback s b (cast (approve s') true) e = absurd (false≢true e)
+
+sf_fallback : (s : ℕ) (x : Step)
+    → signed_is (skip_fallback_is s) x ≡ true
+    → signed_is (fallback_is s) x ≡ true
+unfolding signed_is skip_fallback_is fallback_is
+sf_fallback s (received ev) e = absurd (false≢true e)
+sf_fallback s (cast i false) e = absurd (false≢true e)
+sf_fallback s (cast (notar s' b') true) e = absurd (false≢true e)
+sf_fallback s (cast (skip s') true) e = absurd (false≢true e)
+sf_fallback s (cast (final s') true) e = absurd (false≢true e)
+sf_fallback s (cast (notar_fallback s' b') true) e = absurd (false≢true e)
+sf_fallback s (cast (skip_fallback s') true) e = e
+sf_fallback s (cast (approve s') true) e = absurd (false≢true e)
+
+and_false_mono : (a b b' : Bool) → (a && b) ≡ false → (b' ≡ true → b ≡ true) → (a && b') ≡ false
+and_false_mono false b b' e f = refl
+and_false_mono true b true e f = absurd (true≢false (sym (f refl) ∙ e))
+and_false_mono true b false e f = refl
+
+-- ---- The execution, and what the votor's histories need of it
+
+mod _ (vs : List q.Node) where
+  -- An execution apart from the votor's part of `Run`: its blocks and windows, the certs that
+  -- correct nodes recorded, and what signatures mean.
+  pub record Env : Type 0 where
+    pub slot : ℕ → ℕ
+    pub parent : ℕ → ℕ
+    pub win : ℕ → ℕ
+    pub genesis : ℕ
+    pub genesis_slot : slot genesis ≡ 0
+    pub exec : q.Cert → Execution vs
+    pub exec_θ : (c : q.Cert) → (exec c).θ ≡ q.cert_θ c
+    pub exec_vote : (c : q.Cert) → (exec c).vote ≡ q.cert_vote c
+    pub either_notar : (u : q.Node) (b : ℕ)
+        → In u vs
+        → u.signed (q.notar_or_fallback b) ≡ (u.signed (q.notar b) || u.signed (q.notar_fallback b))
+    pub either_skip : (u : q.Node) (s : ℕ)
+        → In u vs
+        → u.signed (q.skip_or_fallback s) ≡ (u.signed (q.skip s) || u.signed (q.skip_fallback s))
+    pub view : q.Node → ℕ → q.Node → q.Vote
+
+  -- A node recorded the cert.
+  abbrev pub Recorded : Env → q.Node → q.Cert → Type 0
+  Recorded env u c = (t : ℕ) × ((env.exec c).recorded u ≡ some t)
+
+  -- Each correct node's votor history, and what ties it to the execution. `valid` is what the
+  -- Rattle crate proves of its history; the rest is the signer, the blockstore, the pool and
+  -- the deployment.
+  pub record Votors (env : Env) : Type 0 where
+    pub history : q.Node → History
+    -- The Rattle votor: each handler keeps `valid (history fx)`.
+    pub valid_history : (u : q.Node) → In u vs → u.correct ≡ true → valid (history u) ≡ true
+    -- The signer: a correct node signs just the votes that its votor cast and that it signed.
+    pub signs_notar : (u : q.Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (q.notar b) ≡ any (signed_is (notar_is (env.slot b) b)) (history u)
+    pub signs_skip : (u : q.Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (q.skip s) ≡ any (signed_is (skip_is s)) (history u)
+    pub signs_final : (u : q.Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (q.final s) ≡ any (signed_is (final_is s)) (history u)
+    pub signs_notar_fallback : (u : q.Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (q.notar_fallback b)
+          ≡ any (signed_is (notar_fallback_is (env.slot b) b)) (history u)
+    pub signs_skip_fallback : (u : q.Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → u.signed (q.skip_fallback s) ≡ any (signed_is (skip_fallback_is s)) (history u)
+    -- The deployment: windows of `window` slots, and the genesis block's hash is 0.
+    pub windows : (s : ℕ) → env.win s ≡ s / window
+    pub genesis_hash : env.genesis ≡ 0
+    -- The blockstore: a block arrives with its slot and its parent.
+    pub blocks : (u : q.Node) (s b ps pb : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → any (received_is (block_is s b ps pb)) (history u) ≡ true
+        → (s ≡ env.slot b) × (ps ≡ env.slot (env.parent b)) × (pb ≡ env.parent b)
+    -- The pool: what each event that the votor received means (Definitions 12, 15 and 16).
+    pub notar_certs : (u : q.Node) (s b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → any (received_is (notar_cert_is s b)) (history u) ≡ true
+        → Recorded env u (q.notar_cert b)
+    pub parent_readies : (u : q.Node) (s ps pb : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → any (received_is (parent_ready_is s ps pb)) (history u) ≡ true
+        → (ps < s)
+          × (Recorded env u (q.notar_cert pb)
+              ⊎ Recorded env u (q.fallback_cert pb)
+              ⊎ (pb ≡ env.genesis))
+          × ((s' : ℕ) → ps < s' → s' < s → Recorded env u (q.skip_cert s'))
+    pub safe_to_notars : (u : q.Node) (b : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → any (received_is (safe_to_notar_is (env.slot b) b)) (history u) ≡ true
+        → q.SafeToNotar vs (env.view u (env.slot b)) b
+          × (q.first_slot env.win (env.slot b) ≡ false
+              → Recorded env u (q.notar_cert (env.parent b))
+                ⊎ Recorded env u (q.fallback_cert (env.parent b))
+                ⊎ Recorded env u (q.fast_cert (env.parent b)))
+    pub safe_to_skips : (u : q.Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → any (received_is (safe_to_skip_is s)) (history u) ≡ true
+        → (b : ℕ) → env.slot b ≡ s
+        → 2 * total vs ≤ 5 * stake_of (λ w. q.against b (env.view u s w)) vs
+    -- A pool keeps one first-round vote of each validator, and a correct one's is the one its
+    -- votor cast (Definition 12).
+    pub view_genuine : (v u : q.Node) (s : ℕ)
+        → In u vs
+        → u.correct ≡ true
+        → (env.view v s u ≡ q.abstains) ⊎ (env.view v s u ≡ vote_of (first_vote (history u) s))
+
+  -- ---- The votor's part of `Run`
+
+  -- An execution whose correct nodes run the Rattle votor is a `Run`: each votor field of
+  -- `Run` follows from the votor's valid history and the fields of `Votors`.
+  pub run_of : (env : Env) → Votors env → q.Run vs
+  run_of env vt = record {
+    slot = env.slot;
+    parent = env.parent;
+    win = env.win;
+    genesis = env.genesis;
+    genesis_slot = env.genesis_slot;
+    exec = env.exec;
+    exec_θ = env.exec_θ;
+    exec_vote = env.exec_vote;
+    either_notar = env.either_notar;
+    either_skip = env.either_skip;
+    first = λ u s. vote_of (first_vote (vt.history u) s);
+    notar_signed = λ u b m c.
+        vt.signs_notar u b m c
+        ∙ notar_signed_eq (vt.history u) (env.slot b) b (vt.valid_history u m c);
+    skip_signed =
+        λ u s m c. vt.signs_skip u s m c ∙ skip_signed_eq (vt.history u) s (vt.valid_history u m c);
+    view = env.view;
+    view_genuine = vt.view_genuine;
+    final_no_fallback = λ u b m c.
+        rw (vt.signs_final u (env.slot b) m c, vt.signs_notar_fallback u b m c)
+          (and_false_mono _ _ _
+            (fin.final_no_fallback (vt.history u) (env.slot b) (vt.valid_history u m c))
+            (any_imp _ _ (nf_fallback (env.slot b) b) (vt.history u)));
+    final_no_skip_fallback = λ u s m c.
+        rw (vt.signs_final u s m c, vt.signs_skip_fallback u s m c)
+          (and_false_mono _ _ _ (fin.final_no_fallback (vt.history u) s (vt.valid_history u m c))
+            (any_imp _ _ (sf_fallback s) (vt.history u)));
+    final_notarized = λ u s m c f. final_notarized_of env vt u s m c f;
+    safe_to_notar = λ u b m c f. vt.safe_to_notars u b m c (
+        notar_fallback_safe (vt.history u) (env.slot b) b (vt.valid_history u m c)
+          (sym (vt.signs_notar_fallback u b m c) ∙ f));
+    safe_to_skip = λ u s m c f. vt.safe_to_skips u s m c (
+        skip_fallback_safe (vt.history u) s (vt.valid_history u m c)
+          (sym (vt.signs_skip_fallback u s m c) ∙ f));
+    notar_in_window = λ u b m c f later. in_window env vt u b m c f later;
+    notar_after_parent_ready = λ u b m c f first. after_parent_ready env vt u b m c f first;
+  }
+    where
+      final_notarized_of : (env : Env) (vt : Votors env) (u : q.Node) (s : ℕ)
+          → In u vs
+          → u.correct ≡ true
+          → u.signed (q.final s) ≡ true
+          → (b : ℕ) × (env.slot b ≡ s)
+            × (vote_of (first_vote (vt.history u) s) ≡ q.notarizes b)
+            × Recorded env u (q.notar_cert b)
+      final_notarized_of env vt u s m c f =
+          let h = vt.history u in
+          let v = vt.valid_history u m c in
+          let w = fin.final_notarized h s v (sym (vt.signs_final u s m c) ∙ f) in
+          let hp = notar_parent h s w.0 v (first_notar_signed h s w.0 w.1) in
+          let bl = vt.blocks u s w.0 hp.0 hp.1 m c hp.2 in
+          (w.0, sym bl.0, ap vote_of w.1, vt.notar_certs u s w.0 m c w.2)
+
+      in_window : (env : Env) (vt : Votors env) (u : q.Node) (b : ℕ)
+          → In u vs
+          → u.correct ≡ true
+          → u.signed (q.notar b) ≡ true
+          → q.first_slot env.win (env.slot b) ≡ false
+          → (env.slot (env.parent b) + 1 ≡ env.slot b)
+            × ((u.signed (q.notar (env.parent b)) ≡ true) ⊎ (env.parent b ≡ env.genesis))
+      in_window env vt u b m c f nf =
+          let h = vt.history u in
+          let v = vt.valid_history u m c in
+          let hp = notar_parent h (env.slot b) b v (sym (vt.signs_notar u b m c) ∙ f) in
+          let bl = vt.blocks u (env.slot b) b hp.0 hp.1 m c hp.2 in
+          let later : votor_logic.History.first_slot (env.slot b) ≡ false =
+            sym (first_slot_win env.win vt.windows (env.slot b)) ∙ nf in
+          let po = parents.parent_ok_later h (env.slot b) hp.0 hp.1 hp.3 later in
+          let next : suc hp.0 ≡ env.slot b = po.0 in
+          let ps : hp.0 ≡ env.slot (env.parent b) = bl.1 in
+          (omega,
+            elim po.1 [
+              | inl g ↦
+                  let z = and_true _ _ g in
+                  inr (sym bl.2 ∙ (eqb-eq-true_iff hp.1 0).0 z.1 ∙ sym vt.genesis_hash)
+              | inr s ↦ inl (vt.signs_notar u (env.parent b) m c ∙ rw (sym bl.1, sym bl.2) s)
+            ])
+
+      after_parent_ready : (env : Env) (vt : Votors env) (u : q.Node) (b : ℕ)
+          → In u vs
+          → u.correct ≡ true
+          → u.signed (q.notar b) ≡ true
+          → q.first_slot env.win (env.slot b) ≡ true
+          → (env.slot (env.parent b) < env.slot b)
+            × (Recorded env u (q.notar_cert (env.parent b))
+                ⊎ Recorded env u (q.fallback_cert (env.parent b))
+                ⊎ (env.parent b ≡ env.genesis))
+            × ((s : ℕ)
+                → env.slot (env.parent b) < s
+                → s < env.slot b
+                → Recorded env u (q.skip_cert s))
+      after_parent_ready env vt u b m c f fs =
+          let h = vt.history u in
+          let v = vt.valid_history u m c in
+          let hp = notar_parent h (env.slot b) b v (sym (vt.signs_notar u b m c) ∙ f) in
+          let bl = vt.blocks u (env.slot b) b hp.0 hp.1 m c hp.2 in
+          let first : votor_logic.History.first_slot (env.slot b) ≡ true =
+            sym (first_slot_win env.win vt.windows (env.slot b)) ∙ fs in
+          let pr = parents.parent_ok_first h (env.slot b) hp.0 hp.1 hp.3 first in
+          rw (sym bl.1, sym bl.2) (vt.parent_readies u (env.slot b) hp.0 hp.1 m c pr)
+
+-- Theorem 3 for an execution whose correct nodes run the Rattle votor: if correct nodes
+-- finalize `b` and `b'` with `slot b ≤ slot b'`, then `b` is an ancestor of `b'`.
+pub votor_safety :
+    (vs : List q.Node) (a : quantumglow.Certs.Assumption1 vs) (env : Env vs) (vt : Votors vs env)
+    (b b' : ℕ)
+    → q.Finalized vs a (run_of vs env vt) b
+    → q.Finalized vs a (run_of vs env vt) b'
+    → env.slot b ≤ env.slot b'
+    → q.Ancestor env.parent b b'
+unfolding run_of
+votor_safety vs a env vt b b' f f' le = q.safety vs a (run_of vs env vt) b b' f f' le

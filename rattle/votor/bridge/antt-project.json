@@ -1,0 +1,1 @@
+{"name": "votor_bridge", "mounts": {"std": "../../../.antt/rattle/antt/lib", "native": "../../../.antt/rattle/antt/lib/native", "votor_logic": "../logic", "quantumglow": "../../../proofs"}, "native-extensions": ["nat"]}

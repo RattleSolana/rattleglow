@@ -1,0 +1,488 @@
+// Copyright (c) Rattleglow contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Votor's decisions, apart from signing, sending and timers: a Rattle copy of `VotorCore` in
+//! `src/consensus/votor/logic.rs`.
+//!
+//! It decides as the Rust code does, step for step, so that `exhaustive.rs` can test the two
+//! against each other. Slots and block hashes are numbers here: a hash is only compared for
+//! equality, so any injective map from the node's hashes fits.
+
+#![never_panics]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+ghost { use votor_logic.State as state };
+
+/// Slots in each leader window, `SLOTS_PER_WINDOW`.
+pub const SLOTS_PER_WINDOW: u64 = 4;
+
+/// The genesis block's slot and hash.
+pub const GENESIS_SLOT: u64 = 0;
+pub const GENESIS_HASH: u64 = 0;
+
+/// The first slot of the window that `slot` is in.
+pub fn first_slot_in_window(slot: u64) -> u64
+    ensures { result ≡ (slot / 4) * 4 }
+{
+    slot / SLOTS_PER_WINDOW * SLOTS_PER_WINDOW
+}
+
+/// A block: its slot and its hash.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlockId {
+    pub slot: u64,
+    pub hash: u64,
+}
+
+/// A block and its parent, as the blockstore reports it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlockInfo {
+    pub hash: u64,
+    pub parent: BlockId,
+}
+
+/// The kinds of weak cert that the pool reports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CertKind {
+    Notar(u64),
+    NotarFallback(u64),
+    Skip,
+    FastFinal(u64),
+    Final,
+}
+
+/// The kinds of approval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Notar(u64),
+    NotarFallback(u64),
+    Skip,
+}
+
+/// A vote or approval Votor decided to cast.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Notar(u64, u64),
+    Skip(u64),
+    Final(u64),
+    NotarFallback(u64, u64),
+    SkipFallback(u64),
+    Approve(u64, ApprovalKind),
+}
+
+/// Events from the pool. A standstill's votes and approvals are left out: Votor ignores them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PoolEvent {
+    ParentReady { slot: u64, parent: BlockId },
+    SafeToNotar(BlockId),
+    SafeToSkip(u64),
+    WeakCert(u64, CertKind),
+    Approve(u64, ApprovalKind),
+    Standstill(u64),
+}
+
+impl PoolEvent {
+    pub fn slot(&self) -> u64
+        ensures { result ≡ specs.pool_slot self.now }
+    {
+        match *self {
+            PoolEvent::ParentReady { slot, .. } => slot,
+            PoolEvent::SafeToNotar(block) => block.slot,
+            PoolEvent::SafeToSkip(slot) => slot,
+            PoolEvent::WeakCert(slot, _) => slot,
+            PoolEvent::Approve(slot, _) => slot,
+            PoolEvent::Standstill(slot) => slot,
+        }
+    }
+}
+
+/// Events from the blockstore.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockstoreEvent {
+    Block { slot: u64, block_info: BlockInfo },
+    FirstShred(u64),
+    InvalidBlock(u64),
+}
+
+impl BlockstoreEvent {
+    pub fn slot(&self) -> u64
+        ensures { result ≡ specs.blockstore_slot self.now }
+    {
+        match *self {
+            BlockstoreEvent::Block { slot, .. } => slot,
+            BlockstoreEvent::FirstShred(slot) => slot,
+            BlockstoreEvent::InvalidBlock(slot) => slot,
+        }
+    }
+}
+
+/// Timeout events.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    Timeout(u64),
+    CrashedLeader(u64),
+}
+
+impl Timeout {
+    pub fn slot(&self) -> u64
+        ensures { result ≡ specs.timeout_slot self.now }
+    {
+        match *self {
+            Timeout::Timeout(slot) => slot,
+            Timeout::CrashedLeader(slot) => slot,
+        }
+    }
+}
+
+/// What Votor's decisions act on: the signer and the network, and its timers.
+///
+/// `history` is what the votor received and cast so far, newest first. A vote may be cast only
+/// if the history allows it, signed or not, and each cast adds itself and the signer's answer.
+pub trait Effects {
+    ghost history: { Self → specs.History };
+
+    /// Signs and sends what `intent` says. Returns `false` if the signer refused.
+    fn cast(&mut self, intent: Intent) -> bool
+        requires { specs.may_cast (history self.old) intent ≡ true }
+        ensures { history self.new ≡ specs.after_cast (history self.old) intent result };
+
+    /// Sets the timeouts of the leader window starting at `window`.
+    fn set_timeouts(&mut self, window: u64)
+        ensures { history self.new ≡ history self.old };
+}
+
+/// Votor's state for one slot.
+#[derive(Drop)]
+pub struct SlotState {
+    pub voted: bool,
+    pub voted_notar: Option<u64>,
+    pub bad_window: bool,
+    pub block_notarized: Option<u64>,
+    pub parents_ready: BTreeSet<BlockId>,
+    pub received_shred: bool,
+    pub pending_block: Option<BlockInfo>,
+    pub retired: bool,
+}
+
+impl SlotState {
+    pub fn new() -> SlotState
+        ensures { specs.slot_view result ≡ state.blank }
+    {
+        SlotState {
+            voted: false,
+            voted_notar: None,
+            bad_window: false,
+            block_notarized: None,
+            parents_ready: BTreeSet::new(),
+            received_shred: false,
+            pending_block: None,
+            retired: false,
+        }
+    }
+}
+
+/// Votor's state and decisions.
+#[derive(Drop)]
+pub struct VotorCore {
+    pub slots: BTreeMap<u64, SlotState>,
+    pub highest_final_cert_slot: u64,
+}
+
+impl VotorCore {
+    /// Creates the state of a votor that starts at genesis, before any event.
+    pub fn new() -> VotorCore
+        ensures { specs.Inv result [] specs.unexcused }
+    {
+        let genesis = BlockId { slot: GENESIS_SLOT, hash: GENESIS_HASH };
+        let mut genesis_state = SlotState::new();
+        genesis_state.voted = true;
+        genesis_state.voted_notar = Some(GENESIS_HASH);
+        genesis_state.block_notarized = Some(GENESIS_HASH);
+        genesis_state.parents_ready.insert(genesis);
+        genesis_state.retired = true;
+        let mut slots = BTreeMap::new();
+        slots.insert(GENESIS_SLOT, genesis_state);
+        VotorCore { slots, highest_final_cert_slot: GENESIS_SLOT }
+    }
+
+    pub fn is_retired(&self, slot: u64) -> bool
+        ensures { result ≡ (specs.at self.now slot).retired }
+    {
+        match self.slots.get(&slot) {
+            Some(state) => state.retired,
+            None => false,
+        }
+    }
+
+    fn has_voted(&self, slot: u64) -> bool
+        ensures { result ≡ (specs.at self.now slot).voted }
+    {
+        match self.slots.get(&slot) {
+            Some(state) => state.voted,
+            None => false,
+        }
+    }
+
+    fn received_shred(&self, slot: u64) -> bool {
+        match self.slots.get(&slot) {
+            Some(state) => state.received_shred,
+            None => false,
+        }
+    }
+
+    fn state_mut(&mut self, slot: u64) -> &mut SlotState
+        ensures { specs.Lent self.old self.new slot result }
+    {
+        if !self.slots.contains_key(&slot) {
+            self.slots.insert(slot, SlotState::new());
+        }
+        self.slots.get_mut(&slot).unwrap()
+    }
+
+    pub fn first_unpruned_slot(&self) -> u64
+        ensures { result ≡ specs.first_unpruned self.now }
+    {
+        first_slot_in_window(self.highest_final_cert_slot)
+    }
+
+    pub fn should_ignore_pool_event(&self, event: &PoolEvent) -> bool
+        ensures { result ≡ false → specs.Heeds self.now event.now }
+    {
+        let slot = event.slot();
+        match *event {
+            PoolEvent::Standstill(_) => false,
+            PoolEvent::WeakCert(..) | PoolEvent::Approve(..) => slot < self.first_unpruned_slot(),
+            PoolEvent::ParentReady { .. } | PoolEvent::SafeToNotar(_) | PoolEvent::SafeToSkip(_) => {
+                slot < self.first_unpruned_slot() || self.is_retired(slot)
+            }
+        }
+    }
+
+    /// Handles an event from the pool, which the history holds.
+    pub fn handle_pool_event<F: Effects>(&mut self, event: PoolEvent, fx: &mut F)
+        requires arrived { specs.PoolArrived (F-Effects.history fx.old) event }
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+    {
+        if self.should_ignore_pool_event(&event) {
+            return;
+        }
+        match event {
+            PoolEvent::ParentReady { slot, parent } => {
+                self.state_mut(slot).parents_ready.insert(parent);
+                self.check_pending_blocks(fx);
+                fx.set_timeouts(slot);
+            }
+            PoolEvent::SafeToNotar(block) => {
+                fx.cast(Intent::NotarFallback(block.slot, block.hash));
+                self.try_skip_window(block.slot, fx);
+                self.state_mut(block.slot).bad_window = true;
+            }
+            PoolEvent::SafeToSkip(slot) => {
+                fx.cast(Intent::SkipFallback(slot));
+                self.try_skip_window(slot, fx);
+                self.state_mut(slot).bad_window = true;
+            }
+            PoolEvent::WeakCert(slot, kind) => self.handle_weak_cert(slot, kind, fx),
+            PoolEvent::Approve(slot, kind) => {
+                fx.cast(Intent::Approve(slot, kind));
+            }
+            PoolEvent::Standstill(_) => {}
+        }
+    }
+
+    fn handle_weak_cert<F: Effects>(&mut self, slot: u64, kind: CertKind, fx: &mut F)
+        requires arrived { specs.CertArrived (F-Effects.history fx.old) slot kind }
+        requires kept { specs.first_unpruned self.old ≤ slot }
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+    {
+        match kind {
+            CertKind::Notar(hash) => {
+                // Slot 0 holds only the genesis block, which no correct node votes to
+                // notarize: a cert of it is ignored (D27).
+                if slot > 0 {
+                    self.state_mut(slot).block_notarized = Some(hash);
+                    self.try_final(slot, hash, fx);
+                }
+            }
+            CertKind::Final | CertKind::FastFinal(_) => {
+                fx.set_timeouts(first_slot_in_window(slot));
+                if slot > self.highest_final_cert_slot {
+                    self.highest_final_cert_slot = slot;
+                }
+                self.prune();
+            }
+            CertKind::Skip | CertKind::NotarFallback(_) => {}
+        }
+    }
+
+    /// Handles an event from the blockstore, which the history holds.
+    pub fn handle_blockstore_event<F: Effects>(&mut self, event: BlockstoreEvent, fx: &mut F)
+        requires arrived { specs.BlockstoreArrived (F-Effects.history fx.old) event }
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+    {
+        let slot = event.slot();
+        if slot <= self.highest_final_cert_slot || self.is_retired(slot) {
+            return;
+        }
+        match event {
+            BlockstoreEvent::FirstShred(slot) => {
+                self.state_mut(slot).received_shred = true;
+            }
+            BlockstoreEvent::InvalidBlock(slot) => {
+                self.try_skip_window(slot, fx);
+            }
+            BlockstoreEvent::Block { slot, block_info } => {
+                if self.has_voted(slot) {
+                    return;
+                }
+                if self.try_notar(slot, block_info, fx) {
+                    self.check_pending_blocks(fx);
+                } else {
+                    self.state_mut(slot).pending_block = Some(block_info);
+                }
+            }
+        }
+    }
+
+    /// Handles a timeout.
+    pub fn handle_timeout<F: Effects>(&mut self, event: Timeout, fx: &mut F)
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+    {
+        let slot = event.slot();
+        if slot <= self.highest_final_cert_slot || self.is_retired(slot) {
+            return;
+        }
+        match event {
+            Timeout::Timeout(slot) => {
+                if !self.has_voted(slot) {
+                    self.try_skip_window(slot, fx);
+                }
+            }
+            Timeout::CrashedLeader(slot) => {
+                if !self.received_shred(slot) && !self.has_voted(slot) {
+                    self.try_skip_window(slot, fx);
+                }
+            }
+        }
+    }
+
+    fn try_notar<F: Effects>(&mut self, slot: u64, block_info: BlockInfo, fx: &mut F) -> bool
+        requires arrived { specs.BlockArrived (F-Effects.history fx.old) slot block_info }
+        requires after_genesis { 0 < slot }
+        requires kept { specs.Kept self.old slot }
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+        ensures final_slot { self.new.highest_final_cert_slot ≡ self.old.highest_final_cert_slot }
+        ensures grows { specs.Grows (F-Effects.history fx.old) (F-Effects.history fx.new) }
+    {
+        if self.has_voted(slot) {
+            return false;
+        }
+        let parent = block_info.parent;
+        if slot == first_slot_in_window(slot) {
+            let valid_parent = match self.slots.get(&slot) {
+                Some(state) => state.parents_ready.contains(&parent),
+                None => false,
+            };
+            if !valid_parent {
+                return false;
+            }
+        } else {
+            if parent.slot != slot - 1 {
+                return false;
+            }
+            let voted_parent = match self.slots.get(&parent.slot) {
+                Some(state) => state.voted_notar == Some(parent.hash),
+                None => false,
+            };
+            if !voted_parent {
+                return false;
+            }
+        }
+        if !fx.cast(Intent::Notar(slot, block_info.hash)) {
+            return false;
+        }
+        let state = self.state_mut(slot);
+        state.voted = true;
+        state.voted_notar = Some(block_info.hash);
+        state.pending_block = None;
+        self.try_final(slot, block_info.hash, fx);
+        true
+    }
+
+    fn try_final<F: Effects>(&mut self, slot: u64, hash: u64, fx: &mut F)
+        requires after_genesis { 0 < slot }
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+        ensures final_slot { self.new.highest_final_cert_slot ≡ self.old.highest_final_cert_slot }
+        ensures grows { specs.Grows (F-Effects.history fx.old) (F-Effects.history fx.new) }
+    {
+        let ready = match self.slots.get(&slot) {
+            Some(state) => {
+                state.block_notarized == Some(hash)
+                    && state.voted_notar == Some(hash)
+                    && !state.bad_window
+            }
+            None => false,
+        };
+        if ready {
+            fx.cast(Intent::Final(slot));
+            self.state_mut(slot).retired = true;
+        }
+    }
+
+    fn try_skip_window<F: Effects>(&mut self, slot: u64, fx: &mut F)
+        ghost excused: { specs.Excuse }
+        requires kept { specs.first_unpruned self.old ≤ slot }
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) excused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) excused }
+        ensures final_slot { self.new.highest_final_cert_slot ≡ self.old.highest_final_cert_slot }
+    {
+        let start = first_slot_in_window(slot);
+        let mut i = 0;
+        while i < SLOTS_PER_WINDOW {
+            let s = start + i;
+            if !self.has_voted(s) {
+                let state = self.state_mut(s);
+                state.voted = true;
+                state.bad_window = true;
+                fx.cast(Intent::Skip(s));
+            }
+            i += 1;
+        }
+    }
+
+    fn check_pending_blocks<F: Effects>(&mut self, fx: &mut F)
+        requires inv { specs.Inv self.old (F-Effects.history fx.old) specs.unexcused }
+        ensures { specs.Inv self.new (F-Effects.history fx.new) specs.unexcused }
+        ensures final_slot { self.new.highest_final_cert_slot ≡ self.old.highest_final_cert_slot }
+    {
+        let mut pending = Vec::new();
+        for (slot, state) in self.slots.iter() {
+            if state.pending_block.is_some() {
+                pending.push(*slot);
+            }
+        }
+        for slot in pending {
+            let block_info = match self.slots.get(&slot) {
+                Some(state) => state.pending_block,
+                None => None,
+            };
+            if let Some(block_info) = block_info {
+                self.try_notar(slot, block_info, fx);
+            }
+        }
+    }
+
+    fn prune(&mut self)
+        ensures { specs.Pruned self.old self.new }
+    {
+        let first = self.first_unpruned_slot();
+        self.slots = self.slots.split_off(&first);
+    }
+}

@@ -1,6 +1,8 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Logging and tracing setup shared by the binaries.
+
 #[cfg(feature = "telemetry")]
 use std::borrow::Cow;
 use std::io::{IsTerminal, stderr};
@@ -9,10 +11,11 @@ use std::io::{IsTerminal, stderr};
 use fastrace::collector::Config;
 #[cfg(feature = "telemetry")]
 use fastrace_opentelemetry::OpenTelemetryReporter;
+use logforth::append;
 use logforth::bridge::log::LogBridge;
 use logforth::filter::rustlog::RustLogFilterBuilder;
+use logforth::layout::Layout;
 use logforth::record::Level;
-use logforth::{Layout, append};
 #[cfg(feature = "telemetry")]
 use opentelemetry::{InstrumentationScope, KeyValue};
 #[cfg(feature = "telemetry")]
@@ -57,19 +60,21 @@ impl Layout for MinimalLogforthLayout {
     fn format(
         &self,
         record: &logforth::record::Record,
-        _diagnostics: &[Box<dyn logforth::Diagnostic>],
-    ) -> Result<Vec<u8>, logforth::Error> {
+        _context: &dyn logforth::context::Context,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), logforth::error::Error> {
         let level = record.level();
         // Pad the level name to width 5 *before* coloring so the ANSI escape
         // codes don't throw off the alignment.
         let padded = format!("{:>5}", level.to_string());
-        let message = record.payload();
+        let message = record.message().map(|m| m.to_string()).unwrap_or_default();
         let line = if self.colorize {
             format!("{} {message}", padded.color(Self::level_color(level)))
         } else {
             format!("{padded} {message}")
         };
-        Ok(line.into_bytes())
+        buf.extend_from_slice(line.as_bytes());
+        Ok(())
     }
 }
 
@@ -77,10 +82,12 @@ impl Layout for MinimalLogforthLayout {
 ///
 /// The collector endpoint is read from the standard `OTEL_EXPORTER_OTLP_ENDPOINT`
 /// environment variable, falling back to [`DEFAULT_OTLP_ENDPOINT`] for local runs.
+/// Callers must invoke [`fastrace::flush`] on shutdown to avoid losing buffered spans.
+///
+/// # Errors
 ///
 /// Returns an error if the OTLP exporter cannot be built (e.g., the endpoint URL
-/// is malformed). Callers must invoke [`fastrace::flush`] on shutdown to avoid
-/// losing buffered spans.
+/// is malformed).
 #[cfg(feature = "telemetry")]
 pub fn enable_otel_tracing(service_name: &str) -> Result<(), ExporterBuildError> {
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -108,22 +115,28 @@ pub fn enable_otel_tracing(service_name: &str) -> Result<(), ExporterBuildError>
     Ok(())
 }
 
+/// Sets up logging to stderr in a compact layout, filtered by `RUST_LOG` (default `info`).
 pub fn enable_logforth() {
-    enable_logforth_append(append::Stderr::default().with_layout(MinimalLogforthLayout::new()));
+    enable_logforth_append(append::Stderr::default().layout(MinimalLogforthLayout::new()));
 }
 
+/// Sets up logging to stderr in logforth's default layout, filtered like
+/// [`enable_logforth`].
 pub fn enable_logforth_stderr() {
     enable_logforth_append(append::Stderr::default());
 }
 
-fn enable_logforth_append<A: logforth::Append>(to_append: A) {
-    let filter = RustLogFilterBuilder::from_default_env_or("info").build();
-    let logger = logforth::core::builder()
-        .dispatch(|d| d.filter(filter).append(to_append))
+fn enable_logforth_append<A: append::Append>(to_append: A) {
+    let filter = RustLogFilterBuilder::from_default_env_or("info")
+        .unwrap_or_else(|err| {
+            eprintln!("ignoring RUST_LOG ({err}), logging at info");
+            RustLogFilterBuilder::from_spec("info").expect("`info` is a valid filter")
+        })
         .build();
-    log::set_boxed_logger(Box::new(LogBridge::new(logger)))
+    let logger = logforth::builder().filter(filter).append(to_append).build();
+    LogBridge::new(logger)
+        .try_install()
         .expect("logging system has already been set up");
-    log::set_max_level(log::LevelFilter::Trace);
 }
 
 #[cfg(test)]

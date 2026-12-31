@@ -1,0 +1,108 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `try_final`: a finalization vote only for a slot whose voted block has its notarization
+-- cert, and whose window isn't bad; then the slot retires.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Final ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden
+from Rattle.std.specs.Collections.BTree use entries, lookup
+from Rattle.votor.crate.needs use
+    impl-VotorCore-try_final-cast-requires-goal, impl-VotorCore-try_final-returns-clause-grows-goal,
+    impl-VotorCore-try_final-returns-goal
+from Rattle.votor.crate.proofs.Options use opt_eq_some
+from Rattle.votor.crate.proofs.Steps use found, step_slot
+from Rattle.votor.specs use Inv, Kept, opt, slot_view, unexcused, view, view_at
+from Rattle.votor.types use SlotState, VotorCore
+from std.Bool use false, true, true≢false
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use std.Option as so
+from votor_logic.History use History, allowed, cast, final
+from votor_logic.State use any_cons, allowed_final, inv_some, misses_other, next_retire, valid_cast
+
+-- The facts that make the vote allowed.
+final_ok : (c : VotorCore) (h : History) (s hash : ℕ) (st : SlotState)
+    → Inv c h unexcused
+    → 0 < s
+    → lookup (nat_cmp s) (entries c.slots) ≡ so.some st
+    → opt st.voted_notar ≡ so.some hash
+    → opt st.block_notarized ≡ so.some hash
+    → st.bad_window ≡ false
+    → allowed h (final s) ≡ true
+final_ok c h s hash st i pos at voted notarized bad =
+    allowed_final h unexcused s hash (slot_view st) (inv_some (view c) h unexcused s (slot_view st) i (ap view_at at))
+      pos voted notarized bad refl
+
+pub impl-VotorCore-try_final-cast-requires {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_final-cast-requires-goal {𝓁}
+impl-VotorCore-try_final-cast-requires generics known =
+    elim known.match-get.branch [
+      inl way ↦
+        elim way.after-if-eq.branch [
+          inl w ↦
+            final_ok known.args.self.old (generics.F-Effects.history known.args.fx.old) known.args.slot
+              known.args.hash way.in-Some.field-0.now known.requires.inv known.requires.after_genesis
+              (found _ _ _ way.in-Some.is known.get.ensures.value)
+              (opt_eq_some {𝓁} _ _ (sym w.eq-then-eq.ensures.value ∙ w.if-eq-then-eq.is))
+              (opt_eq_some {𝓁} _ _ (sym way.eq.ensures.value ∙ w.if-eq.is))
+              w.if-not-bad_window.is
+        | inr w ↦ absurd (true≢false (sym known.if-ready.is ∙ way.ready-is ∙ w.ready-is))
+        ]
+    | inr way ↦ absurd (true≢false (sym known.if-ready.is ∙ way.ready-is))
+    ]
+
+pub impl-VotorCore-try_final-returns {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_final-returns-goal {𝓁}
+impl-VotorCore-try_final-returns generics known =
+    elim known.if-ready.branch [
+      inl way ↦
+        let h = generics.F-Effects.history known.args.fx.old in
+        let s = known.args.slot in
+        let r = way.cast.result in
+        let allowed_now : allowed h (final s) ≡ true =
+          elim known.match-get.branch [
+            inl m ↦
+              elim m.after-if-eq.branch [
+                inl w ↦
+                  final_ok known.args.self.old h s known.args.hash m.in-Some.field-0.now known.requires.inv
+                    known.requires.after_genesis (found _ _ _ m.in-Some.is known.get.ensures.value)
+                    (opt_eq_some {𝓁} _ _ (sym w.eq-then-eq.ensures.value ∙ w.if-eq-then-eq.is))
+                    (opt_eq_some {𝓁} _ _ (sym m.eq.ensures.value ∙ w.if-eq.is))
+                    w.if-not-bad_window.is
+              | inr w ↦ absurd (true≢false (sym way.if-ready.is ∙ m.ready-is ∙ w.ready-is))
+              ]
+          | inr m ↦ absurd (true≢false (sym way.if-ready.is ∙ m.ready-is))
+          ] in
+        let kept : Kept known.args.self.old s =
+          elim known.match-get.branch [
+            inl m ↦ λ none.
+              absurd (so.none-ne-some _ (sym none ∙ ap view_at (found _ _ _ m.in-Some.is known.get.ensures.value)))
+          | inr m ↦ absurd (true≢false (sym way.if-ready.is ∙ m.ready-is))
+          ] in
+        rw way.cast.ensures.value
+          (step_slot known.args.self.old known.args.self.new h (cast (final s) r) unexcused unexcused s
+            way.state_mut.result known.requires.inv
+            (valid_cast h (final s) r known.requires.inv.valid_history allowed_now)
+            way.state_mut.ensures.value kept (λ t q. misses_other (final s) r t q) (λ t q. refl)
+            (rw way.end-value (next_retire h unexcused s r _ _ refl refl refl refl (λ ps pb. refl) refl refl)))
+    | inr way ↦ rw (way.end-self, way.end-fx) known.requires.inv
+    ]
+
+pub impl-VotorCore-try_final-returns-clause-grows {𝓁}
+    : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_set-BTreeSet-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → impl-VotorCore-try_final-returns-clause-grows-goal {𝓁}
+impl-VotorCore-try_final-returns-clause-grows generics known =
+    elim known.if-ready.branch [
+      inl way ↦ λ p e.
+        rw way.cast.ensures.value
+          (any_cons p (cast (final known.args.slot) way.cast.result) (generics.F-Effects.history known.args.fx.old) e)
+    | inr way ↦ λ p e. rw way.end-fx e
+    ]

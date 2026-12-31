@@ -1,0 +1,969 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the Rattle votor keeps, as its contracts see it, and the invariant that ties it to the
+-- history: each fact the votor acts on was received or cast, and each flag that would let it
+-- cast a vote is set only while the history allows that vote. `rattle/votor/src/lib.rt`
+-- proves that every handler keeps `Inv`, and the lemmas here are its steps.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from votor_logic.Final use or_true_right
+from votor_logic.FirstRound use and_true
+from votor_logic.History use
+    History, Intent, Step, allowed, any, approve, block_is, block_ok, cast, fallback_is, final,
+    final_is, first_round_is, first_slot, notar, notar_cert_is, notar_fallback, notar_is,
+    notar_notarized_is, parent_ok, parent_ready_is, received, received_is, safe_to_notar_is,
+    safe_to_skip_is, signed_is, skip, skip_fallback, valid, window
+
+-- ---- The votor's state
+
+-- One slot's state, as `SlotState` in lib.rt. `ready ps pb` says whether block `pb` of slot
+-- `ps` is in `parents_ready`, and `pending` is a pending block's hash and parent.
+pub record Slot : Type 0 where
+  pub voted : Bool
+  pub voted_notar : Option ℕ
+  pub bad_window : Bool
+  pub block_notarized : Option ℕ
+  pub ready : ℕ → ℕ → Bool
+  pub pending : Option (ℕ × ℕ × ℕ)
+  pub retired : Bool
+
+-- A slot's state before any event, as `SlotState::new`.
+abbrev pub blank : Slot
+blank = record {
+  voted = false;
+  voted_notar = none;
+  bad_window = false;
+  block_notarized = none;
+  ready = λ ps pb. false;
+  pending = none;
+  retired = false;
+}
+
+-- The state of each slot that the votor keeps, and the highest slot with a finalization cert.
+pub record Core : Type 0 where
+  pub final_slot : ℕ
+  pub slot : ℕ → Option Slot
+
+-- The first slot that pruning keeps: that of the window of the highest finalized slot.
+abbrev pub first_unpruned : ℕ → ℕ
+first_unpruned f = (f / window) * window
+
+-- A slot's state, or the blank one if the votor keeps none.
+abbrev pub or_blank : Option Slot → Slot
+or_blank none = blank
+or_blank (some st) = st
+
+-- A fallback vote of slot `s` may be cast before its `bad_window` is set, while `excused`
+-- names `s`: the handlers of SafeToNotar and SafeToSkip cast it, then skip the window, and
+-- only then set the flag.
+abbrev pub excuses : Option ℕ → ℕ → Bool
+excuses none s = false
+excuses (some e) s = eqb e s
+
+-- ---- The invariant
+
+-- Slot `s`'s state agrees with history `h`. The genesis block is voted for and notarized in
+-- slot 0, and ready as its parent, without any step of the history.
+pub record SlotOk (h : History) (e : Option ℕ) (s : ℕ) (st : Slot) : Type 0 where
+  pub unvoted : st.voted ≡ false → any (signed_is (first_round_is s)) h ≡ false
+  pub voted_for : (b : ℕ)
+      → st.voted_notar ≡ some b
+      → (any (signed_is (notar_is s b)) h ≡ true) ⊎ ((s ≡ 0) × (b ≡ 0))
+  pub notarized : (b : ℕ)
+      → st.block_notarized ≡ some b
+      → (any (received_is (notar_cert_is s b)) h ≡ true) ⊎ (s ≡ 0)
+  pub parent_ready : (ps pb : ℕ)
+      → st.ready ps pb ≡ true
+      → (any (received_is (parent_ready_is s ps pb)) h ≡ true) ⊎ (s ≡ 0)
+  pub pending_block : (b ps pb : ℕ)
+      → st.pending ≡ some (b, ps, pb)
+      → (any (received_is (block_is s b ps pb)) h ≡ true) × (0 < s)
+  pub good_window :
+      st.bad_window ≡ false → excuses e s ≡ false → any (signed_is (fallback_is s)) h ≡ false
+  pub unretired : st.retired ≡ false → any (signed_is (final_is s)) h ≡ false
+
+-- What the invariant asks of a slot that the votor keeps, or of one it doesn't: nothing below
+-- the first unpruned slot, and a blank state's facts from there on.
+abbrev pub AtSlot : History → Option ℕ → ℕ → ℕ → Option Slot → Type 0
+AtSlot h e fu s none = fu ≤ s → SlotOk h e s blank
+AtSlot h e fu s (some st) = SlotOk h e s st
+
+-- The invariant: the history is valid, and each slot agrees with it.
+pub record Inv (c : Core) (h : History) (e : Option ℕ) : Type 0 where
+  pub valid_history : valid h ≡ true
+  pub slots : (s : ℕ) → AtSlot h e (first_unpruned c.final_slot) s (c.slot s)
+
+-- A slot's facts, if the votor keeps it or it is not pruned.
+pub inv_at : (c : Core) (h : History) (e : Option ℕ) (s : ℕ)
+    → Inv c h e
+    → (c.slot s ≡ none → first_unpruned c.final_slot ≤ s)
+    → SlotOk h e s (or_blank (c.slot s))
+inv_at c h e s i kept = go (c.slot s) refl (i.slots s)
+  where
+    go : (o : Option Slot)
+        → c.slot s ≡ o
+        → AtSlot h e (first_unpruned c.final_slot) s o
+        → SlotOk h e s (or_blank o)
+    go none is at = at (kept is)
+    go (some st) is at = at
+
+pub inv_some : (c : Core) (h : History) (e : Option ℕ) (s : ℕ) (st : Slot)
+    → Inv c h e
+    → c.slot s ≡ some st
+    → SlotOk h e s st
+inv_some c h e s st i is =
+    let at : AtSlot h e (first_unpruned c.final_slot) s (some st) =
+      std.Path.subst (λ o. AtSlot h e (first_unpruned c.final_slot) s o) is (i.slots s) in
+    at
+
+pub inv_none : (c : Core) (h : History) (e : Option ℕ) (s : ℕ)
+    → Inv c h e
+    → c.slot s ≡ none
+    → first_unpruned c.final_slot ≤ s
+    → SlotOk h e s blank
+inv_none c h e s i is le =
+    let at : AtSlot h e (first_unpruned c.final_slot) s none =
+      std.Path.subst (λ o. AtSlot h e (first_unpruned c.final_slot) s o) is (i.slots s) in
+    at le
+
+-- ---- Histories
+
+-- `||` with a true side is true.
+pub or_true_left_of : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_true_left_of true b e = refl
+or_true_left_of false b e = absurd (false≢true e)
+
+-- A step that casts no signed vote that matters to slot `s`'s flags.
+abbrev pub Misses : Step → ℕ → Type 0
+Misses x s =
+    (signed_is (first_round_is s) x ≡ false)
+    × (signed_is (fallback_is s) x ≡ false)
+    × (signed_is (final_is s) x ≡ false)
+
+pub misses_received : (ev : votor_logic.History.Event) (s : ℕ) → Misses (received ev) s
+unfolding signed_is
+misses_received ev s = (refl, refl, refl)
+
+pub misses_refused : (i : Intent) (s : ℕ) → Misses (cast i false) s
+unfolding signed_is
+misses_refused i s = (refl, refl, refl)
+
+pub misses_approve : (s s' : ℕ) (r : Bool) → Misses (cast (approve s') r) s
+unfolding signed_is first_round_is fallback_is final_is
+misses_approve s s' false = (refl, refl, refl)
+misses_approve s s' true = (refl, refl, refl)
+
+-- The slot that a vote is about.
+abbrev pub slot_of : Intent → ℕ
+slot_of (notar s b) = s
+slot_of (skip s) = s
+slot_of (final s) = s
+slot_of (notar_fallback s b) = s
+slot_of (skip_fallback s) = s
+slot_of (approve s) = s
+
+-- A vote misses every other slot.
+pub misses_other : (i : Intent) (r : Bool) (t : ℕ) → eqb t (slot_of i) ≡ false → Misses (cast i r) t
+unfolding signed_is first_round_is fallback_is final_is
+misses_other i false t ne = (refl, refl, refl)
+misses_other (notar s b) true t ne = (ne, refl, refl)
+misses_other (skip s) true t ne = (ne, refl, refl)
+misses_other (final s) true t ne = (refl, refl, ne)
+misses_other (notar_fallback s b) true t ne = (refl, ne, refl)
+misses_other (skip_fallback s) true t ne = (refl, ne, refl)
+misses_other (approve s) true t ne = (refl, refl, refl)
+
+-- A test that no step passes stays false after one that misses it.
+any_false_step : (p : Step → Bool) (x : Step) (h : History)
+    → p x ≡ false
+    → any p h ≡ false
+    → any p (x ∷ h) ≡ false
+unfolding any
+any_false_step p x h px ph = rw (px, ph) refl
+
+-- One that some step passes stays true.
+pub any_true_step :
+    (p : Step → Bool) (x : Step) (h : History) → any p h ≡ true → any p (x ∷ h) ≡ true
+unfolding any
+any_true_step p x h ph = or_true_right (p x) (any p h) ph
+
+-- A fact `F` of history `h`, or of the genesis block, stays one after a step.
+or_step : {A : Type 0} (p : Step → Bool) (x : Step) (h : History)
+    → (any p h ≡ true) ⊎ A
+    → (any p (x ∷ h) ≡ true) ⊎ A
+or_step p x h (inl e) = inl (any_true_step p x h e)
+or_step p x h (inr a) = inr a
+
+-- What a step and a change of a slot's state from `st` to `st'` must meet for the slot to
+-- stay in agreement: a flag is cleared only if it was clear and the step casts no vote it
+-- guards, and each fact is an old one or comes from the new history.
+pub record Next (h : History) (e e' : Option ℕ) (s : ℕ) (st st' : Slot) (x : Step) : Type 0 where
+  pub voted : st'.voted ≡ false → (st.voted ≡ false) × (signed_is (first_round_is s) x ≡ false)
+  pub window :
+      st'.bad_window ≡ false
+      → excuses e' s ≡ false
+      → (st.bad_window ≡ false) × (excuses e s ≡ false) × (signed_is (fallback_is s) x ≡ false)
+  pub retired : st'.retired ≡ false → (st.retired ≡ false) × (signed_is (final_is s) x ≡ false)
+  pub voted_for : (b : ℕ)
+      → st'.voted_notar ≡ some b
+      → (st.voted_notar ≡ some b) ⊎ (any (signed_is (notar_is s b)) (x ∷ h) ≡ true)
+  pub notarized : (b : ℕ)
+      → st'.block_notarized ≡ some b
+      → (st.block_notarized ≡ some b) ⊎ (any (received_is (notar_cert_is s b)) (x ∷ h) ≡ true)
+  pub parent_ready : (ps pb : ℕ)
+      → st'.ready ps pb ≡ true
+      → (st.ready ps pb ≡ true) ⊎ (any (received_is (parent_ready_is s ps pb)) (x ∷ h) ≡ true)
+  pub pending_block : (b ps pb : ℕ)
+      → st'.pending ≡ some (b, ps, pb)
+      → (st.pending ≡ some (b, ps, pb))
+        ⊎ ((any (received_is (block_is s b ps pb)) (x ∷ h) ≡ true) × (0 < s))
+
+-- A slot agrees with the history after a step that meets `Next`.
+pub slot_next : (h : History) (e e' : Option ℕ) (s : ℕ) (st st' : Slot) (x : Step)
+    → SlotOk h e s st
+    → Next h e e' s st st' x
+    → SlotOk (x ∷ h) e' s st'
+slot_next h e e' s st st' x ok n = record {
+  unvoted = λ v.
+      let p = n.voted v in any_false_step (signed_is (first_round_is s)) x h p.1 (ok.unvoted p.0);
+  voted_for = λ b is. by_old (n.voted_for b is);
+  notarized = λ b is. by_old_cert (n.notarized b is);
+  parent_ready = λ ps pb is. by_old_ready ps pb (n.parent_ready ps pb is);
+  pending_block = λ b ps pb is. by_old_pending b ps pb (n.pending_block b ps pb is);
+  good_window = λ w ex.
+      let p = n.window w ex in
+      any_false_step (signed_is (fallback_is s)) x h p.2 (ok.good_window p.0 p.1);
+  unretired = λ r.
+      let p = n.retired r in any_false_step (signed_is (final_is s)) x h p.1 (ok.unretired p.0);
+}
+  where
+    by_old : {b : ℕ}
+        → (st.voted_notar ≡ some b) ⊎ (any (signed_is (notar_is s b)) (x ∷ h) ≡ true)
+        → (any (signed_is (notar_is s b)) (x ∷ h) ≡ true) ⊎ ((s ≡ 0) × (b ≡ 0))
+    by_old {b} (inl old) = or_step (signed_is (notar_is s b)) x h (ok.voted_for b old)
+    by_old {b} (inr new) = inl new
+
+    by_old_cert : {b : ℕ}
+        → (st.block_notarized ≡ some b) ⊎ (any (received_is (notar_cert_is s b)) (x ∷ h) ≡ true)
+        → (any (received_is (notar_cert_is s b)) (x ∷ h) ≡ true) ⊎ (s ≡ 0)
+    by_old_cert {b} (inl old) = or_step (received_is (notar_cert_is s b)) x h (ok.notarized b old)
+    by_old_cert {b} (inr new) = inl new
+
+    by_old_ready : (ps pb : ℕ)
+        → (st.ready ps pb ≡ true) ⊎ (any (received_is (parent_ready_is s ps pb)) (x ∷ h) ≡ true)
+        → (any (received_is (parent_ready_is s ps pb)) (x ∷ h) ≡ true) ⊎ (s ≡ 0)
+    by_old_ready ps pb (inl old) =
+        or_step (received_is (parent_ready_is s ps pb)) x h (ok.parent_ready ps pb old)
+    by_old_ready ps pb (inr new) = inl new
+
+    by_old_pending : (b ps pb : ℕ)
+        → (st.pending ≡ some (b, ps, pb))
+          ⊎ ((any (received_is (block_is s b ps pb)) (x ∷ h) ≡ true) × (0 < s))
+        → (any (received_is (block_is s b ps pb)) (x ∷ h) ≡ true) × (0 < s)
+    by_old_pending b ps pb (inl old) =
+        let p = ok.pending_block b ps pb old in
+        (any_true_step (received_is (block_is s b ps pb)) x h p.0, p.1)
+    by_old_pending b ps pb (inr new) = new
+
+-- A step that misses a slot keeps it in agreement.
+pub slot_misses : (h : History) (e : Option ℕ) (s : ℕ) (st : Slot) (x : Step)
+    → SlotOk h e s st
+    → Misses x s
+    → SlotOk (x ∷ h) e s st
+slot_misses h e s st x ok m = slot_next h e e s st st x ok record {
+  voted = λ v. (v, m.0);
+  window = λ w ex. (w, ex, m.1);
+  retired = λ r. (r, m.2);
+  voted_for = λ b is. inl is;
+  notarized = λ b is. inl is;
+  parent_ready = λ ps pb is. inl is;
+  pending_block = λ b ps pb is. inl is;
+}
+
+-- What a change of a slot's state, with no step, must meet: as `Next`, of the same history.
+pub record Change (h : History) (e e' : Option ℕ) (s : ℕ) (st st' : Slot) : Type 0 where
+  pub voted : st'.voted ≡ false → st.voted ≡ false
+  pub window :
+      st'.bad_window ≡ false
+      → excuses e' s ≡ false
+      → (st.bad_window ≡ false) × (excuses e s ≡ false)
+  pub retired : st'.retired ≡ false → st.retired ≡ false
+  pub voted_for : (b : ℕ)
+      → st'.voted_notar ≡ some b
+      → (st.voted_notar ≡ some b) ⊎ (any (signed_is (notar_is s b)) h ≡ true)
+  pub notarized : (b : ℕ)
+      → st'.block_notarized ≡ some b
+      → (st.block_notarized ≡ some b) ⊎ (any (received_is (notar_cert_is s b)) h ≡ true)
+  pub parent_ready : (ps pb : ℕ)
+      → st'.ready ps pb ≡ true
+      → (st.ready ps pb ≡ true) ⊎ (any (received_is (parent_ready_is s ps pb)) h ≡ true)
+  pub pending_block : (b ps pb : ℕ)
+      → st'.pending ≡ some (b, ps, pb)
+      → (st.pending ≡ some (b, ps, pb))
+        ⊎ ((any (received_is (block_is s b ps pb)) h ≡ true) × (0 < s))
+
+pub slot_change : (h : History) (e e' : Option ℕ) (s : ℕ) (st st' : Slot)
+    → SlotOk h e s st
+    → Change h e e' s st st'
+    → SlotOk h e' s st'
+slot_change h e e' s st st' ok n = record {
+  unvoted = λ v. ok.unvoted (n.voted v);
+  voted_for = λ b is. by_old (n.voted_for b is);
+  notarized = λ b is. by_old_cert (n.notarized b is);
+  parent_ready = λ ps pb is. by_old_ready ps pb (n.parent_ready ps pb is);
+  pending_block = λ b ps pb is. by_old_pending b ps pb (n.pending_block b ps pb is);
+  good_window = λ w ex. let p = n.window w ex in ok.good_window p.0 p.1;
+  unretired = λ r. ok.unretired (n.retired r);
+}
+  where
+    by_old : {b : ℕ}
+        → (st.voted_notar ≡ some b) ⊎ (any (signed_is (notar_is s b)) h ≡ true)
+        → (any (signed_is (notar_is s b)) h ≡ true) ⊎ ((s ≡ 0) × (b ≡ 0))
+    by_old {b} (inl old) = ok.voted_for b old
+    by_old {b} (inr new) = inl new
+
+    by_old_cert : {b : ℕ}
+        → (st.block_notarized ≡ some b) ⊎ (any (received_is (notar_cert_is s b)) h ≡ true)
+        → (any (received_is (notar_cert_is s b)) h ≡ true) ⊎ (s ≡ 0)
+    by_old_cert {b} (inl old) = ok.notarized b old
+    by_old_cert {b} (inr new) = inl new
+
+    by_old_ready : (ps pb : ℕ)
+        → (st.ready ps pb ≡ true) ⊎ (any (received_is (parent_ready_is s ps pb)) h ≡ true)
+        → (any (received_is (parent_ready_is s ps pb)) h ≡ true) ⊎ (s ≡ 0)
+    by_old_ready ps pb (inl old) = ok.parent_ready ps pb old
+    by_old_ready ps pb (inr new) = inl new
+
+    by_old_pending : (b ps pb : ℕ)
+        → (st.pending ≡ some (b, ps, pb))
+          ⊎ ((any (received_is (block_is s b ps pb)) h ≡ true) × (0 < s))
+        → (any (received_is (block_is s b ps pb)) h ≡ true) × (0 < s)
+    by_old_pending b ps pb (inl old) = ok.pending_block b ps pb old
+    by_old_pending b ps pb (inr new) = new
+
+-- ---- The invariant across changes
+
+-- The first unpruned slot only grows with the finalized one.
+pub first_unpruned_mono : (f f' : ℕ) → f ≤ f' → first_unpruned f ≤ first_unpruned f'
+first_unpruned_mono f f' le = omega
+
+-- What a slot that changed must meet, and the others: those of the old state, with the same
+-- excuse, and a first unpruned slot that did not fall.
+at_slot_step : (h : History) (x : Step) (e : Option ℕ) (fu fu' t : ℕ) (o : Option Slot)
+    → fu ≤ fu'
+    → Misses x t
+    → AtSlot h e fu t o
+    → AtSlot (x ∷ h) e fu' t o
+at_slot_step h x e fu fu' t none le m at = λ le'. slot_misses h e t blank x (at omega) m
+at_slot_step h x e fu fu' t (some st) le m at = slot_misses h e t st x at m
+
+-- A slot whose excuse doesn't change keeps its agreement.
+excused_same : (h : History) (e e' : Option ℕ) (t : ℕ) (st : Slot)
+    → excuses e t ≡ excuses e' t
+    → SlotOk h e t st
+    → SlotOk h e' t st
+excused_same h e e' t st same ok = record {
+  unvoted = ok.unvoted;
+  voted_for = ok.voted_for;
+  notarized = ok.notarized;
+  parent_ready = ok.parent_ready;
+  pending_block = ok.pending_block;
+  good_window = λ w ex. ok.good_window w (same ∙ ex);
+  unretired = ok.unretired;
+}
+
+at_slot_excused : (h : History) (e e' : Option ℕ) (fu t : ℕ) (o : Option Slot)
+    → excuses e t ≡ excuses e' t
+    → AtSlot h e fu t o
+    → AtSlot h e' fu t o
+at_slot_excused h e e' fu t none same at = λ le. excused_same h e e' t blank same (at le)
+at_slot_excused h e e' fu t (some st) same at = excused_same h e e' t st same at
+
+-- A step that changes at most slot `s`. The caller shows that slot's agreement.
+pub inv_next : (c c' : Core) (h : History) (x : Step) (e e' : Option ℕ) (s : ℕ)
+    → Inv c h e
+    → valid (x ∷ h) ≡ true
+    → first_unpruned c.final_slot ≤ first_unpruned c'.final_slot
+    → ((t : ℕ) → eqb t s ≡ false → c'.slot t ≡ c.slot t)
+    → ((t : ℕ) → eqb t s ≡ false → Misses x t)
+    → ((t : ℕ) → eqb t s ≡ false → excuses e t ≡ excuses e' t)
+    → AtSlot (x ∷ h) e' (first_unpruned c'.final_slot) s (c'.slot s)
+    → Inv c' (x ∷ h) e'
+inv_next c c' h x e e' s i v le same misses excused here = record {
+  valid_history = v;
+  slots = λ t. by_slot t (eqb t s) refl;
+}
+  where
+    by_slot : (t : ℕ) (q : Bool)
+        → eqb t s ≡ q
+        → AtSlot (x ∷ h) e' (first_unpruned c'.final_slot) t (c'.slot t)
+    by_slot t true q = rw ((native.Bool.eqb-eq-true_iff t s).0 q) here
+    by_slot t false q = rw (same t q) (
+        at_slot_excused (x ∷ h) e e' (first_unpruned c'.final_slot) t (c.slot t) (excused t q) (
+          at_slot_step h x e (first_unpruned c.final_slot) (first_unpruned c'.final_slot) t
+            (c.slot t) le (misses t q) (i.slots t)))
+
+-- A change of at most slot `s`, with no step.
+pub inv_change : (c c' : Core) (h : History) (e e' : Option ℕ) (s : ℕ)
+    → Inv c h e
+    → first_unpruned c.final_slot ≤ first_unpruned c'.final_slot
+    → ((t : ℕ) → eqb t s ≡ false → c'.slot t ≡ c.slot t)
+    → ((t : ℕ) → eqb t s ≡ false → excuses e t ≡ excuses e' t)
+    → AtSlot h e' (first_unpruned c'.final_slot) s (c'.slot s)
+    → Inv c' h e'
+inv_change c c' h e e' s i le same excused here = record {
+  valid_history = i.valid_history;
+  slots = λ t. by_slot t (eqb t s) refl;
+}
+  where
+    by_slot :
+        (t : ℕ) (q : Bool) → eqb t s ≡ q → AtSlot h e' (first_unpruned c'.final_slot) t (c'.slot t)
+    by_slot t true q = rw ((native.Bool.eqb-eq-true_iff t s).0 q) here
+    by_slot t false q = rw (same t q) (
+        at_slot_excused h e e' (first_unpruned c'.final_slot) t (c.slot t) (excused t q)
+          (move (c.slot t) (i.slots t)))
+      where
+        move : (o : Option Slot)
+            → AtSlot h e (first_unpruned c.final_slot) t o
+            → AtSlot h e (first_unpruned c'.final_slot) t o
+        move none at = λ le'. at omega
+        move (some st) at = at
+
+-- A received event keeps the invariant.
+pub inv_received : (c : Core) (h : History) (e : Option ℕ) (ev : votor_logic.History.Event)
+    → Inv c h e
+    → Inv c (received ev ∷ h) e
+unfolding valid
+inv_received c h e ev i = record {
+  valid_history = i.valid_history;
+  slots = λ t.
+      at_slot_step h (received ev) e (first_unpruned c.final_slot) (first_unpruned c.final_slot) t
+        (c.slot t) omega (misses_received ev t) (i.slots t);
+}
+
+-- A vote that misses every slot, such as a refused or an approval, keeps the invariant.
+pub inv_misses : (c : Core) (h : History) (x : Step) (e : Option ℕ)
+    → Inv c h e
+    → valid (x ∷ h) ≡ true
+    → ((t : ℕ) → Misses x t)
+    → Inv c (x ∷ h) e
+inv_misses c h x e i v misses = record {
+  valid_history = v;
+  slots = λ t.
+      at_slot_step h x e (first_unpruned c.final_slot) (first_unpruned c.final_slot) t (c.slot t)
+        omega (misses t) (i.slots t);
+}
+
+-- Pruning: the finalized slot grows, and each slot keeps its state or is dropped below the
+-- new first unpruned slot.
+pub inv_prune : (c c' : Core) (h : History) (e : Option ℕ)
+    → Inv c h e
+    → c.final_slot ≤ c'.final_slot
+    → ((t : ℕ) → (c'.slot t ≡ c.slot t) ⊎ ((c'.slot t ≡ none) × (t < first_unpruned c'.final_slot)))
+    → Inv c' h e
+inv_prune c c' h e i le kept = record {
+  valid_history = i.valid_history;
+  slots = λ t. by_slot t (kept t);
+}
+  where
+    by_slot : (t : ℕ)
+        → (c'.slot t ≡ c.slot t) ⊎ ((c'.slot t ≡ none) × (t < first_unpruned c'.final_slot))
+        → AtSlot h e (first_unpruned c'.final_slot) t (c'.slot t)
+    by_slot t (inl same) = rw same (move (c.slot t) (i.slots t))
+      where
+        move : (o : Option Slot)
+            → AtSlot h e (first_unpruned c.final_slot) t o
+            → AtSlot h e (first_unpruned c'.final_slot) t o
+        move none at = λ le'. at (omega (first_unpruned_mono c.final_slot c'.final_slot le))
+        move (some st) at = at
+    by_slot t (inr gone) = rw gone.0 λ le'. absurd (omega (gone.1, le'))
+
+-- ---- Votes that the invariant allows
+
+pub valid_cast : (h : History) (i : Intent) (r : Bool)
+    → valid h ≡ true
+    → allowed h i ≡ true
+    → valid (cast i r ∷ h) ≡ true
+unfolding valid
+valid_cast h i false v a = v
+valid_cast h i true v a = rw (a, v) refl
+
+-- A slot that hasn't voted may skip.
+pub allowed_skip : (h : History) (e : Option ℕ) (s : ℕ) (st : Slot)
+    → SlotOk h e s st
+    → st.voted ≡ false
+    → allowed h (skip s) ≡ true
+unfolding allowed
+allowed_skip h e s st ok v = rw (ok.unvoted v) refl
+
+-- If each step that passes `p` passes `q`, so does some step of a history where one passes `p`.
+pub any_imp : (p q : Step → Bool)
+    → ((x : Step) → p x ≡ true → q x ≡ true)
+    → (g : History) → any p g ≡ true
+    → any q g ≡ true
+unfolding any
+any_imp p q f [] e = absurd (false≢true e)
+any_imp p q f (x ∷ g) e = by (p x) refl (any_imp p q f g)
+  where
+    by : (c : Bool) → p x ≡ c → (any p g ≡ true → any q g ≡ true) → (q x || any q g) ≡ true
+    by true px rest = or_true_left_of (q x) (any q g) (f x px)
+    by false px rest =
+        or_true_right (q x) (any q g) (rest (std.Path.ap (λ c. c || any p g) (sym px) ∙ e))
+
+-- The pieces of a true `a && b && c && d`.
+and4 :
+    (a b c d : Bool) → (a && b && c && d) ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
+and4 a b c d e =
+    let p = and_true (a && b && c) d e in
+    let q = and_true (a && b) c p.0 in let r = and_true a b q.0 in (r.0, r.1, q.1, p.1)
+
+-- An arrived block with an allowed parent passes `block_ok`.
+block_step : (h : History) (s b ps pb : ℕ) (x : Step)
+    → parent_ok h s ps pb ≡ true
+    → received_is (block_is s b ps pb) x ≡ true
+    → received_is (block_ok h s b) x ≡ true
+unfolding received_is block_is block_ok
+block_step h s b ps pb (received (votor_logic.History.block s' b' ps' pb')) parent e =
+    let p = and4 (eqb s s') (eqb b b') (eqb ps ps') (eqb pb pb') e in
+    let ps_eq = (native.Bool.eqb-eq-true_iff ps ps').0 p.2 in
+    let pb_eq = (native.Bool.eqb-eq-true_iff pb pb').0 p.3 in
+    rw (p.0, p.1, sym ps_eq, sym pb_eq, parent) refl
+block_step h s b ps pb (received (votor_logic.History.parent_ready s' ps' pb')) parent e =
+    absurd (false≢true e)
+block_step h s b ps pb (received (votor_logic.History.notar_cert s' b')) parent e =
+    absurd (false≢true e)
+block_step h s b ps pb (received (votor_logic.History.safe_to_notar s' b')) parent e =
+    absurd (false≢true e)
+block_step h s b ps pb (received (votor_logic.History.safe_to_skip s')) parent e =
+    absurd (false≢true e)
+block_step h s b ps pb (received votor_logic.History.other) parent e = absurd (false≢true e)
+block_step h s b ps pb (cast i r) parent e = absurd (false≢true e)
+
+-- A block whose parent is allowed, in a slot that hasn't voted, may be notarized.
+pub allowed_notar : (h : History) (e : Option ℕ) (s b ps pb : ℕ) (st : Slot)
+    → SlotOk h e s st
+    → st.voted ≡ false
+    → any (received_is (block_is s b ps pb)) h ≡ true
+    → parent_ok h s ps pb ≡ true
+    → allowed h (notar s b) ≡ true
+unfolding allowed
+allowed_notar h e s b ps pb st ok v arrived parent =
+    rw (ok.unvoted v,
+        any_imp (received_is (block_is s b ps pb)) (received_is (block_ok h s b))
+          (λ x. block_step h s b ps pb x parent) h arrived)
+      refl
+
+-- In a window's first slot, a parent that was ready.
+pub parent_ok_first : (h : History) (s ps pb : ℕ)
+    → first_slot s ≡ true
+    → any (received_is (parent_ready_is s ps pb)) h ≡ true
+    → parent_ok h s ps pb ≡ true
+unfolding parent_ok
+parent_ok_first h s ps pb first ready = rw (first, ready) refl
+
+-- In a later slot, the block in the slot before that the history voted for, or genesis.
+pub parent_ok_later : (h : History) (s ps pb : ℕ)
+    → first_slot s ≡ false
+    → suc ps ≡ s
+    → (any (signed_is (notar_is ps pb)) h ≡ true) ⊎ ((ps ≡ 0) × (pb ≡ 0))
+    → parent_ok h s ps pb ≡ true
+unfolding parent_ok
+parent_ok_later h s ps pb later next (inl voted) =
+    rw (later, sym next, (native.Bool.eqb-eq-true_iff (suc ps) (suc ps)).1 refl, voted)
+      (or_true_right (eqb ps 0 && eqb pb 0) true refl)
+parent_ok_later h s ps pb later next (inr genesis) =
+    rw (later, sym next, (native.Bool.eqb-eq-true_iff (suc ps) (suc ps)).1 refl, genesis.0,
+        genesis.1)
+      refl
+
+-- A signed vote for a block whose notarization cert arrived passes `notar_notarized_is`.
+notarized_step : (h : History) (s b : ℕ) (x : Step)
+    → any (received_is (notar_cert_is s b)) h ≡ true
+    → signed_is (notar_is s b) x ≡ true
+    → signed_is (notar_notarized_is h s) x ≡ true
+unfolding signed_is notar_is notar_notarized_is
+notarized_step h s b (received ev) cert e = absurd (false≢true e)
+notarized_step h s b (cast (notar s' b') true) cert e =
+    let p = and_true (eqb s s') (eqb b b') e in
+    rw (p.0, sym ((native.Bool.eqb-eq-true_iff b b').0 p.1), cert) refl
+notarized_step h s b (cast (notar s' b') false) cert e = absurd (false≢true e)
+notarized_step h s b (cast (skip s') true) cert e = absurd (false≢true e)
+notarized_step h s b (cast (skip s') false) cert e = absurd (false≢true e)
+notarized_step h s b (cast (final s') true) cert e = absurd (false≢true e)
+notarized_step h s b (cast (final s') false) cert e = absurd (false≢true e)
+notarized_step h s b (cast (notar_fallback s' b') true) cert e = absurd (false≢true e)
+notarized_step h s b (cast (notar_fallback s' b') false) cert e = absurd (false≢true e)
+notarized_step h s b (cast (skip_fallback s') true) cert e = absurd (false≢true e)
+notarized_step h s b (cast (skip_fallback s') false) cert e = absurd (false≢true e)
+notarized_step h s b (cast (approve s') true) cert e = absurd (false≢true e)
+notarized_step h s b (cast (approve s') false) cert e = absurd (false≢true e)
+
+-- A slot that voted for a block whose notarization cert arrived, with no fallback vote, may
+-- be finalized.
+pub allowed_final : (h : History) (e : Option ℕ) (s b : ℕ) (st : Slot)
+    → SlotOk h e s st
+    → 0 < s
+    → st.voted_notar ≡ some b
+    → st.block_notarized ≡ some b
+    → st.bad_window ≡ false
+    → excuses e s ≡ false
+    → allowed h (final s) ≡ true
+unfolding allowed
+allowed_final h e s b st ok pos voted notarized good ex =
+    let cert = not_genesis (ok.notarized b notarized) in
+    let vote = not_genesis_vote (ok.voted_for b voted) in
+    rw
+      (any_imp (signed_is (notar_is s b)) (signed_is (notar_notarized_is h s))
+          (λ x. notarized_step h s b x cert) h vote,
+        ok.good_window good ex)
+      refl
+  where
+    not_genesis : {A : Type 0} → A ⊎ (s ≡ 0) → A
+    not_genesis (inl a) = a
+    not_genesis (inr zero) = absurd (omega (pos, zero))
+
+    not_genesis_vote : {A : Type 0} → A ⊎ ((s ≡ 0) × (b ≡ 0)) → A
+    not_genesis_vote (inl a) = a
+    not_genesis_vote (inr g) = absurd (omega (pos, g.0))
+
+-- After SafeToNotar or SafeToSkip, a slot that isn't retired may cast a fallback vote.
+pub allowed_notar_fallback : (h : History) (e : Option ℕ) (s b : ℕ) (st : Slot)
+    → SlotOk h e s st
+    → any (received_is (safe_to_notar_is s b)) h ≡ true
+    → st.retired ≡ false
+    → allowed h (notar_fallback s b) ≡ true
+unfolding allowed
+allowed_notar_fallback h e s b st ok safe r = rw (safe, ok.unretired r) refl
+
+pub allowed_skip_fallback : (h : History) (e : Option ℕ) (s : ℕ) (st : Slot)
+    → SlotOk h e s st
+    → any (received_is (safe_to_skip_is s)) h ≡ true
+    → st.retired ≡ false
+    → allowed h (skip_fallback s) ≡ true
+unfolding allowed
+allowed_skip_fallback h e s st ok safe r = rw (safe, ok.unretired r) refl
+
+pub allowed_approve : (h : History) (s : ℕ) → allowed h (approve s) ≡ true
+unfolding allowed
+allowed_approve h s = refl
+
+-- ---- The start
+
+-- Before any step, a blank slot agrees with the history.
+pub blank_empty : (e : Option ℕ) (s : ℕ) → SlotOk [] e s blank
+unfolding any
+blank_empty e s = record {
+  unvoted = λ v. refl;
+  voted_for = λ b is. absurd (std.Option.none-ne-some _ is);
+  notarized = λ b is. absurd (std.Option.none-ne-some _ is);
+  parent_ready = λ ps pb is. absurd (false≢true is);
+  pending_block = λ b ps pb is. absurd (std.Option.none-ne-some _ is);
+  good_window = λ w ex. refl;
+  unretired = λ r. refl;
+}
+
+-- So does genesis: voted for, retired, and with nothing pending.
+pub genesis_empty : (e : Option ℕ) (st : Slot)
+    → st.voted ≡ true
+    → st.retired ≡ true
+    → st.pending ≡ none
+    → ((b : ℕ) → st.voted_notar ≡ some b → b ≡ 0)
+    → SlotOk [] e 0 st
+unfolding any
+genesis_empty e st voted retired pending genesis_vote = record {
+  unvoted = λ v. absurd (true≢false (sym voted ∙ v));
+  voted_for = λ b is. inr (refl, genesis_vote b is);
+  notarized = λ b is. inr refl;
+  parent_ready = λ ps pb is. inr refl;
+  pending_block = λ b ps pb is. absurd (std.Option.none-ne-some _ (sym pending ∙ is));
+  good_window = λ w ex. refl;
+  unretired = λ r. absurd (true≢false (sym retired ∙ r));
+}
+
+pub valid_empty : valid [] ≡ true
+unfolding valid
+valid_empty = refl
+
+-- A votor at genesis: slot 0 as above, and no other.
+pub start_at : (e : Option ℕ) (t : ℕ) (st : Slot)
+    → st.voted ≡ true
+    → st.retired ≡ true
+    → st.pending ≡ none
+    → ((b : ℕ) → st.voted_notar ≡ some b → b ≡ 0)
+    → AtSlot [] e 0 t (cond (eqb t 0) (some st) none)
+start_at e t st voted retired pending genesis_vote = by (eqb t 0) refl
+  where
+    by : (c : Bool) → eqb t 0 ≡ c → AtSlot [] e 0 t (cond c (some st) none)
+    by true q =
+        rw ((native.Bool.eqb-eq-true_iff t 0).0 q)
+          (genesis_empty e st voted retired pending genesis_vote)
+    by false q = λ le. blank_empty e t
+
+-- ---- The changes that the handlers make to one slot
+
+-- A test that a vote fails, signed or not.
+pub signed_false :
+    (p : Intent → Bool) (i : Intent) (r : Bool) → p i ≡ false → signed_is p (cast i r) ≡ false
+unfolding signed_is
+signed_false p i false e = refl
+signed_false p i true e = e
+
+-- `try_final`: a finalization vote, and the slot retires.
+pub next_retire : (h : History) (e : Option ℕ) (s : ℕ) (r : Bool) (st st' : Slot)
+    → st'.voted ≡ st.voted
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ st.bad_window
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ st.ready ps pb)
+    → st'.pending ≡ st.pending
+    → st'.retired ≡ true
+    → Next h e e s st st' (cast (final s) r)
+unfolding first_round_is fallback_is
+next_retire h e s r st st' voted vn bad bn ready pending retired = record {
+  voted = λ v. (sym voted ∙ v, signed_false (first_round_is s) (final s) r refl);
+  window = λ w ex. (sym bad ∙ w, ex, signed_false (fallback_is s) (final s) r refl);
+  retired = λ r'. absurd (true≢false (sym retired ∙ r'));
+  voted_for = λ b is. inl (sym vn ∙ is);
+  notarized = λ b is. inl (sym bn ∙ is);
+  parent_ready = λ ps pb is. inl (sym (ready ps pb) ∙ is);
+  pending_block = λ b ps pb is. inl (sym pending ∙ is);
+}
+
+-- `try_notar`: a signed notarization vote of `b`, and the slot has voted for it.
+pub next_notar : (h : History) (e : Option ℕ) (s b : ℕ) (st st' : Slot)
+    → st'.voted ≡ true
+    → st'.voted_notar ≡ some b
+    → st'.bad_window ≡ st.bad_window
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ st.ready ps pb)
+    → st'.pending ≡ none
+    → st'.retired ≡ st.retired
+    → Next h e e s st st' (cast (notar s b) true)
+unfolding fallback_is final_is any signed_is notar_is
+next_notar h e s b st st' voted vn bad bn ready pending retired = record {
+  voted = λ v. absurd (true≢false (sym voted ∙ v));
+  window = λ w ex. (sym bad ∙ w, ex, refl);
+  retired = λ r'. (sym retired ∙ r', refl);
+  voted_for = λ b' is.
+      let same : b ≡ b' = some_inj (sym vn ∙ is) in
+      inr (
+        rw (sym same, (native.Bool.eqb-eq-true_iff s s).1 refl,
+            (native.Bool.eqb-eq-true_iff b b).1 refl)
+          refl);
+  notarized = λ b' is. inl (sym bn ∙ is);
+  parent_ready = λ ps pb is. inl (sym (ready ps pb) ∙ is);
+  pending_block = λ b' ps pb is. absurd (std.Option.none-ne-some _ (sym pending ∙ is));
+}
+  where
+    some_inj : {x y : ℕ} → some x ≡ some y → x ≡ y
+    some_inj {x} p = std.Path.ap (λ o. std.Option.get_or o x) p
+
+-- `try_skip_window`: the slot votes, its window is bad, and it casts a skip vote.
+pub next_skip : (h : History) (e : Option ℕ) (s : ℕ) (r : Bool) (st st' : Slot)
+    → st'.voted ≡ true
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ true
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ st.ready ps pb)
+    → st'.pending ≡ st.pending
+    → st'.retired ≡ st.retired
+    → Next h e e s st st' (cast (skip s) r)
+unfolding final_is
+next_skip h e s r st st' voted vn bad bn ready pending retired = record {
+  voted = λ v. absurd (true≢false (sym voted ∙ v));
+  window = λ w ex. absurd (true≢false (sym bad ∙ w));
+  retired = λ r'. (sym retired ∙ r', signed_false (final_is s) (skip s) r refl);
+  voted_for = λ b is. inl (sym vn ∙ is);
+  notarized = λ b is. inl (sym bn ∙ is);
+  parent_ready = λ ps pb is. inl (sym (ready ps pb) ∙ is);
+  pending_block = λ b ps pb is. inl (sym pending ∙ is);
+}
+
+-- A notarization cert of `b` was recorded.
+pub change_cert : (h : History) (e : Option ℕ) (s b : ℕ) (st st' : Slot)
+    → any (received_is (notar_cert_is s b)) h ≡ true
+    → st'.voted ≡ st.voted
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ st.bad_window
+    → st'.block_notarized ≡ some b
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ st.ready ps pb)
+    → st'.pending ≡ st.pending
+    → st'.retired ≡ st.retired
+    → Change h e e s st st'
+change_cert h e s b st st' cert voted vn bad bn ready pending retired = record {
+  voted = λ v. sym voted ∙ v;
+  window = λ w ex. (sym bad ∙ w, ex);
+  retired = λ r. sym retired ∙ r;
+  voted_for = λ b' is. inl (sym vn ∙ is);
+  notarized = λ b' is. inr (rw (sym (some_inj (sym bn ∙ is))) cert);
+  parent_ready = λ ps pb is. inl (sym (ready ps pb) ∙ is);
+  pending_block = λ b' ps pb is. inl (sym pending ∙ is);
+}
+  where
+    some_inj : {x y : ℕ} → some x ≡ some y → x ≡ y
+    some_inj {x} p = std.Path.ap (λ o. std.Option.get_or o x) p
+
+-- Block `p1` of slot `p0` became ready as a parent in the slot.
+pub change_ready : (h : History) (e : Option ℕ) (s p0 p1 : ℕ) (st st' : Slot)
+    → any (received_is (parent_ready_is s p0 p1)) h ≡ true
+    → st'.voted ≡ st.voted
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ st.bad_window
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ true → (st.ready ps pb ≡ true) ⊎ ((ps ≡ p0) × (pb ≡ p1)))
+    → st'.pending ≡ st.pending
+    → st'.retired ≡ st.retired
+    → Change h e e s st st'
+change_ready h e s p0 p1 st st' ready_now voted vn bad bn ready pending retired = record {
+  voted = λ v. sym voted ∙ v;
+  window = λ w ex. (sym bad ∙ w, ex);
+  retired = λ r. sym retired ∙ r;
+  voted_for = λ b is. inl (sym vn ∙ is);
+  notarized = λ b is. inl (sym bn ∙ is);
+  parent_ready = λ ps pb is. by ps pb (ready ps pb is);
+  pending_block = λ b ps pb is. inl (sym pending ∙ is);
+}
+  where
+    by : (ps pb : ℕ)
+        → (st.ready ps pb ≡ true) ⊎ ((ps ≡ p0) × (pb ≡ p1))
+        → (st.ready ps pb ≡ true) ⊎ (any (received_is (parent_ready_is s ps pb)) h ≡ true)
+    by ps pb (inl old) = inl old
+    by ps pb (inr new) = inr (rw (new.0, new.1) ready_now)
+
+-- A block of the slot is pending.
+pub change_pending : (h : History) (e : Option ℕ) (s b ps pb : ℕ) (st st' : Slot)
+    → any (received_is (block_is s b ps pb)) h ≡ true
+    → 0 < s
+    → st'.voted ≡ st.voted
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ st.bad_window
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps' pb' : ℕ) → st'.ready ps' pb' ≡ st.ready ps' pb')
+    → st'.pending ≡ some (b, ps, pb)
+    → st'.retired ≡ st.retired
+    → Change h e e s st st'
+change_pending h e s b ps pb st st' arrived pos voted vn bad bn ready pending retired = record {
+  voted = λ v. sym voted ∙ v;
+  window = λ w ex. (sym bad ∙ w, ex);
+  retired = λ r. sym retired ∙ r;
+  voted_for = λ b' is. inl (sym vn ∙ is);
+  notarized = λ b' is. inl (sym bn ∙ is);
+  parent_ready = λ ps' pb' is. inl (sym (ready ps' pb') ∙ is);
+  pending_block = λ b' ps' pb' is.
+      let same : (b, ps, pb) ≡ (b', ps', pb') =
+        std.Path.ap (λ o. std.Option.get_or o (b, ps, pb)) (sym pending ∙ is) in
+      inr
+        (rw (sym (std.Path.ap (λ q. q.0) same), sym (std.Path.ap (λ q. q.1) same),
+              sym (std.Path.ap (λ q. q.2) same))
+            arrived,
+          pos);
+}
+
+-- The slot's window is marked bad, which ends any excuse.
+pub change_bad : (h : History) (e e' : Option ℕ) (s : ℕ) (st st' : Slot)
+    → st'.voted ≡ st.voted
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ true
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ st.ready ps pb)
+    → st'.pending ≡ st.pending
+    → st'.retired ≡ st.retired
+    → Change h e e' s st st'
+change_bad h e e' s st st' voted vn bad bn ready pending retired = record {
+  voted = λ v. sym voted ∙ v;
+  window = λ w ex. absurd (true≢false (sym bad ∙ w));
+  retired = λ r. sym retired ∙ r;
+  voted_for = λ b is. inl (sym vn ∙ is);
+  notarized = λ b is. inl (sym bn ∙ is);
+  parent_ready = λ ps pb is. inl (sym (ready ps pb) ∙ is);
+  pending_block = λ b ps pb is. inl (sym pending ∙ is);
+}
+
+pub eqb_sym_false : (t s : ℕ) → eqb t s ≡ false → eqb s t ≡ false
+eqb_sym_false t s q = by (eqb s t) refl
+  where
+    by : (c : Bool) → eqb s t ≡ c → c ≡ false
+    by true p =
+        sym ((native.Bool.eqb-eq-true_iff t s).1 (sym ((native.Bool.eqb-eq-true_iff s t).0 p))) ∙ q
+    by false p = refl
+
+-- A fallback vote of slot `s`, cast before the slot's window is marked bad: the invariant
+-- holds with `s` excused.
+pub inv_fallback : (c : Core) (h : History) (s : ℕ) (i : Intent) (r : Bool)
+    → Inv c h none
+    → valid (cast i r ∷ h) ≡ true
+    → slot_of i ≡ s
+    → first_round_is s i ≡ false
+    → final_is s i ≡ false
+    → Inv c (cast i r ∷ h) (some s)
+inv_fallback c h s i r inv v at not_first not_final =
+    inv_next c c h (cast i r) none (some s) s inv v omega (λ t q. refl)
+      (λ t q. misses_other i r t (rw at q)) (λ t q. sym (eqb_sym_false t s q))
+      (here (c.slot s) (inv.slots s))
+  where
+    next : (st : Slot) → Next h none (some s) s st st (cast i r)
+    next st = record {
+      voted = λ v'. (v', signed_false (first_round_is s) i r not_first);
+      window = λ w ex. absurd (true≢false (sym ((native.Bool.eqb-eq-true_iff s s).1 refl) ∙ ex));
+      retired = λ r'. (r', signed_false (final_is s) i r not_final);
+      voted_for = λ b is. inl is;
+      notarized = λ b is. inl is;
+      parent_ready = λ ps pb is. inl is;
+      pending_block = λ b ps pb is. inl is;
+    }
+
+    here : (o : Option Slot)
+        → AtSlot h none (first_unpruned c.final_slot) s o
+        → AtSlot (cast i r ∷ h) (some s) (first_unpruned c.final_slot) s o
+    here none at = λ le. slot_next h none (some s) s blank blank (cast i r) (at le) (next blank)
+    here (some st) at = slot_next h none (some s) s st st (cast i r) at (next st)
+
+-- ---- The first slot of a window, as the crate computes it
+
+pub first_slot_of : (s : ℕ) → s ≡ (s / window) * window → first_slot s ≡ true
+first_slot_of s e = (native.Bool.eqb-eq-true_iff (s % window) 0).1 omega
+
+pub later_slot_of : (s : ℕ) → (s ≡ (s / window) * window → ⊥) → first_slot s ≡ false
+later_slot_of s ne = by (first_slot s) refl
+  where
+    by : (c : Bool) → first_slot s ≡ c → c ≡ false
+    by true p =
+        absurd
+          (ne let z : s % window ≡ 0 = (native.Bool.eqb-eq-true_iff (s % window) 0).0 p in omega)
+    by false p = refl
+
+-- A vote that wasn't signed misses every slot.
+pub misses_unsigned : (i : Intent) (t : ℕ) → Misses (cast i false) t
+unfolding signed_is
+misses_unsigned i t = (refl, refl, refl)
+
+-- A step on top keeps what the history had.
+pub any_cons : (p : Step → Bool) (x : Step) (h : History) → any p h ≡ true → any p (x ∷ h) ≡ true
+unfolding any
+any_cons p x h e = or_true_right (p x) (any p h) e
+
+-- A change that the slot's view doesn't see.
+pub change_none : (h : History) (e : Option ℕ) (s : ℕ) (st st' : Slot)
+    → st'.voted ≡ st.voted
+    → st'.voted_notar ≡ st.voted_notar
+    → st'.bad_window ≡ st.bad_window
+    → st'.block_notarized ≡ st.block_notarized
+    → ((ps pb : ℕ) → st'.ready ps pb ≡ st.ready ps pb)
+    → st'.pending ≡ st.pending
+    → st'.retired ≡ st.retired
+    → Change h e e s st st'
+change_none h e s st st' voted vn bad bn ready pending retired = record {
+  voted = λ v. sym voted ∙ v;
+  window = λ w ex. (sym bad ∙ w, ex);
+  retired = λ r. sym retired ∙ r;
+  voted_for = λ b is. inl (sym vn ∙ is);
+  notarized = λ b is. inl (sym bn ∙ is);
+  parent_ready = λ ps pb is. inl (sym (ready ps pb) ∙ is);
+  pending_block = λ b ps pb is. inl (sym pending ∙ is);
+}

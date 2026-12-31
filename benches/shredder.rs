@@ -1,9 +1,10 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Benchmarks of shredding and deshredding slices.
+
 #![expect(clippy::unwrap_used, reason = "benchmarks panic on setup failure")]
 
-use alpenglow::crypto::signature::SecretKey;
 use alpenglow::shredder::{
     AontShredder, CodingOnlyShredder, DATA_SHREDS, PetsShredder, RegularShredder, Shredder,
     TOTAL_SHREDS, ValidatedShred,
@@ -24,13 +25,11 @@ fn shred<S: Shredder>(bencher: divan::Bencher) {
         .counter(BytesCount::new(size))
         .with_inputs(|| {
             let slice = create_slice_with_invalid_txs(size);
-            let mut rng = rand::rng();
-            let sk = SecretKey::new(&mut rng);
             let shredder = S::default();
-            (shredder, slice, sk)
+            (shredder, slice)
         })
-        .bench_values(|(mut shredder, slice, sk): (S, Slice, SecretKey)| {
-            let _ = shredder.shred(&slice, &sk).unwrap();
+        .bench_values(|(mut shredder, slice): (S, Slice)| {
+            let _ = shredder.shred(&slice).unwrap();
         });
 }
 
@@ -42,10 +41,8 @@ fn deshred<S: Shredder>(bencher: divan::Bencher) {
         .counter(BytesCount::new(size))
         .with_inputs(|| {
             let slice = create_slice_with_invalid_txs(size);
-            let mut rng = rand::rng();
-            let sk = SecretKey::new(&mut rng);
             let mut shredder = S::default();
-            let mut shreds = shredder.shred(&slice, &sk).unwrap().map(Some);
+            let mut shreds = shredder.shred(&slice).unwrap().map(Some);
             // need at least DATA_SHREDS to reconstruct and want to include as many coding shreds as possible which should be at the end of the array
             // so mark the first TOTAL_SHREDS - DATA_SHREDS as None
             for shred in shreds.iter_mut().take(TOTAL_SHREDS - DATA_SHREDS) {

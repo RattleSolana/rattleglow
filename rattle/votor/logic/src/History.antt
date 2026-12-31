@@ -1,0 +1,166 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The history of one votor: the events it received and the votes it cast, and which votes a
+-- history allows. These are the rules that `Run` in `quantumglow.Safety` takes as hypotheses
+-- about a correct node's votes, stated over what one votor sees. `exhaustive.rs` checks the
+-- Rust votor against the same rules.
+--
+-- Slots and block hashes are numbers. A block is a slot and a hash, and the genesis block is
+-- slot 0 with hash 0. A history lists its newest step first.
+from Prim.Native.Nat use suc, ℕ, ◌%◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- Slots in each leader window, `SLOTS_PER_WINDOW`.
+abbrev pub window : ℕ
+window = 4
+
+-- A slot is the first of its window.
+abbrev pub first_slot : ℕ → Bool
+first_slot s = eqb (s % window) 0
+
+-- A vote or approval that Votor asks to sign and send, as `Intent` in `logic.rs`. The kind
+-- of an approval is left out: no rule depends on it.
+pub data Intent : Type 0 where
+  notar : ℕ → ℕ → Intent
+  skip : ℕ → Intent
+  final : ℕ → Intent
+  notar_fallback : ℕ → ℕ → Intent
+  skip_fallback : ℕ → Intent
+  approve : ℕ → Intent
+
+-- An event that Votor received. `other` stands for every event that no rule depends on.
+pub data Event : Type 0 where
+  -- `block s b ps pb`: block `b` of slot `s`, whose parent is block `pb` of slot `ps`.
+  block : ℕ → ℕ → ℕ → ℕ → Event
+  -- `parent_ready s ps pb`: block `pb` of slot `ps` is ready as a parent in slot `s`.
+  parent_ready : ℕ → ℕ → ℕ → Event
+  -- `notar_cert s b`: a notarization cert of block `b` of slot `s` was recorded.
+  notar_cert : ℕ → ℕ → Event
+  safe_to_notar : ℕ → ℕ → Event
+  safe_to_skip : ℕ → Event
+  other : Event
+
+-- One step of a history: an event received, or a vote cast and whether the signer signed it.
+pub data Step : Type 0 where
+  received : Event → Step
+  cast : Intent → Bool → Step
+
+abbrev pub History : Type 0
+History = List Step
+
+-- Some step of the history passes the test.
+unfoldable pub any : (Step → Bool) → History → Bool
+any p [] = false
+any p (x ∷ h) = p x || any p h
+
+-- A step that received an event that passes the test.
+unfoldable pub received_is : (Event → Bool) → Step → Bool
+received_is p (received e) = p e
+received_is p (cast i signed) = false
+
+-- A step that cast a vote that passes the test, and that the signer signed.
+unfoldable pub signed_is : (Intent → Bool) → Step → Bool
+signed_is p (received e) = false
+signed_is p (cast i signed) = signed && p i
+
+-- Tests of one event.
+unfoldable pub block_is : ℕ → ℕ → ℕ → ℕ → Event → Bool
+block_is s b ps pb (block s' b' ps' pb') = eqb s s' && eqb b b' && eqb ps ps' && eqb pb pb'
+block_is s b ps pb _ = false
+
+unfoldable pub parent_ready_is : ℕ → ℕ → ℕ → Event → Bool
+parent_ready_is s ps pb (parent_ready s' ps' pb') = eqb s s' && eqb ps ps' && eqb pb pb'
+parent_ready_is s ps pb _ = false
+
+unfoldable pub notar_cert_is : ℕ → ℕ → Event → Bool
+notar_cert_is s b (notar_cert s' b') = eqb s s' && eqb b b'
+notar_cert_is s b _ = false
+
+unfoldable pub safe_to_notar_is : ℕ → ℕ → Event → Bool
+safe_to_notar_is s b (safe_to_notar s' b') = eqb s s' && eqb b b'
+safe_to_notar_is s b _ = false
+
+unfoldable pub safe_to_skip_is : ℕ → Event → Bool
+safe_to_skip_is s (safe_to_skip s') = eqb s s'
+safe_to_skip_is s _ = false
+
+-- Tests of one vote.
+unfoldable pub notar_is : ℕ → ℕ → Intent → Bool
+notar_is s b (notar s' b') = eqb s s' && eqb b b'
+notar_is s b _ = false
+
+unfoldable pub skip_is : ℕ → Intent → Bool
+skip_is s (skip s') = eqb s s'
+skip_is s _ = false
+
+-- A notarization or skip vote in slot `s`: a first-round vote.
+unfoldable pub first_round_is : ℕ → Intent → Bool
+first_round_is s (notar s' b') = eqb s s'
+first_round_is s (skip s') = eqb s s'
+first_round_is s _ = false
+
+unfoldable pub final_is : ℕ → Intent → Bool
+final_is s (final s') = eqb s s'
+final_is s _ = false
+
+unfoldable pub notar_fallback_is : ℕ → ℕ → Intent → Bool
+notar_fallback_is s b (notar_fallback s' b') = eqb s s' && eqb b b'
+notar_fallback_is s b _ = false
+
+unfoldable pub skip_fallback_is : ℕ → Intent → Bool
+skip_fallback_is s (skip_fallback s') = eqb s s'
+skip_fallback_is s _ = false
+
+-- A fallback vote in slot `s`.
+unfoldable pub fallback_is : ℕ → Intent → Bool
+fallback_is s (notar_fallback s' b') = eqb s s'
+fallback_is s (skip_fallback s') = eqb s s'
+fallback_is s _ = false
+
+-- A notarization vote in slot `s` for a block whose notarization cert the history holds.
+unfoldable pub notar_notarized_is : History → ℕ → Intent → Bool
+notar_notarized_is h s (notar s' b') = eqb s s' && any (received_is (notar_cert_is s b')) h
+notar_notarized_is h s _ = false
+
+-- Block `pb` of slot `ps` may be the parent of a notarization vote in slot `s`: in a
+-- window's first slot after ParentReady for it (Algorithm 2, line 11, and Definition 15);
+-- in a later slot if it is in the slot before, and is the genesis block or one the history
+-- voted to notarize (Algorithm 2, line 11).
+unfoldable pub parent_ok : History → ℕ → ℕ → ℕ → Bool
+parent_ok h s ps pb =
+    cond (first_slot s) (any (received_is (parent_ready_is s ps pb)) h)
+      (eqb (suc ps) s && ((eqb ps 0 && eqb pb 0) || any (signed_is (notar_is ps pb)) h))
+
+-- A block of slot `s` with hash `b`, with a parent that `parent_ok` allows.
+unfoldable pub block_ok : History → ℕ → ℕ → Event → Bool
+block_ok h s b (block s' b' ps pb) = eqb s s' && eqb b b' && parent_ok h s ps pb
+block_ok h s b _ = false
+
+-- The history allows casting the vote next.
+unfoldable pub allowed : History → Intent → Bool
+-- Lemma 22: one first-round vote a slot; and a notarization only of a block that arrived,
+-- with a parent that `parent_ok` allows.
+allowed h (notar s b) =
+    not (any (signed_is (first_round_is s)) h) && any (received_is (block_ok h s b)) h
+allowed h (skip s) = not (any (signed_is (first_round_is s)) h)
+-- Algorithm 2, line 19, and Lemma 24: a finalization only after voting to notarize a block
+-- whose notarization cert was recorded, and never in a slot with a fallback vote.
+allowed h (final s) =
+    any (signed_is (notar_notarized_is h s)) h && not (any (signed_is (fallback_is s)) h)
+-- Definition 16, and Lemma 24: a fallback vote only after SafeToNotar or SafeToSkip, and
+-- never in a finalized slot.
+allowed h (notar_fallback s b) =
+    any (received_is (safe_to_notar_is s b)) h && not (any (signed_is (final_is s)) h)
+allowed h (skip_fallback s) =
+    any (received_is (safe_to_skip_is s)) h && not (any (signed_is (final_is s)) h)
+allowed h (approve s) = true
+
+-- Every vote of the history that the signer signed was allowed when it was cast.
+unfoldable pub valid : History → Bool
+valid [] = true
+valid (received e ∷ h) = valid h
+valid (cast i true ∷ h) = allowed h i && valid h
+valid (cast i false ∷ h) = valid h

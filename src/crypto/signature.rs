@@ -49,6 +49,14 @@ impl SecretKey {
         Self(sk)
     }
 
+    /// Creates the secret key with the given 32-byte Ed25519 seed, for tests and test
+    /// vectors.
+    #[cfg(test)]
+    pub(crate) fn from_seed_for_test(bytes: [u8; 32]) -> Self {
+        let sk: SigningKey = bytes.into();
+        Self(sk)
+    }
+
     /// Converts this secret key into the corresponding public key.
     #[must_use]
     pub fn to_pk(&self) -> PublicKey {
@@ -88,6 +96,18 @@ impl PublicKey {
             .as_ref()
             .try_into()
             .expect("verification key is always 32 bytes")
+    }
+}
+
+impl PublicKey {
+    /// Creates a public key from raw bytes, for tests of keys that are not valid points.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bytes are not a valid public key encoding.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_test(bytes: [u8; 32]) -> Self {
+        Self(VerificationKey::try_from(bytes).expect("valid key encoding"))
     }
 }
 

@@ -24,7 +24,6 @@ use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
 use self::parent_ready_state::ParentReadyState;
-use crate::consensus::pool::finality_tracker::FinalizationEvent;
 use crate::{BlockId, Slot};
 
 /// Keeps track of the parent-ready condition across slots.
@@ -141,32 +140,6 @@ impl ParentReadyTracker {
             }
         }
         newly_certified
-    }
-
-    /// Handles the given finalization event.
-    ///
-    /// Marks blocks as notarized-fallback and slots as skipped as appropriate.
-    ///
-    /// Returns at most one newly ready parent (for the highest slot).
-    /// For consistency with other functions it still returns a `Vec`.
-    pub(super) fn handle_finalization(
-        &mut self,
-        event: FinalizationEvent,
-    ) -> SmallVec<[(Slot, BlockId); 1]> {
-        let mut parents_ready = SmallVec::<[(Slot, BlockId); 1]>::new();
-        if let Some(finalized) = &event.finalized {
-            parents_ready.extend(self.mark_notar_fallback(finalized));
-        }
-        for block_id in &event.implicitly_finalized {
-            parents_ready.extend(self.mark_notar_fallback(block_id));
-        }
-        for slot in event.implicitly_skipped {
-            parents_ready.extend(self.mark_skipped(slot));
-        }
-
-        // keep only highest slot ParentReady
-        let maybe_parent = parents_ready.iter().max_by_key(|(slot, _)| slot);
-        maybe_parent.into_iter().cloned().collect()
     }
 
     /// Returns list of all valid parents for the given slot, as of now.
@@ -378,59 +351,6 @@ mod tests {
 
         // now we should be notified of genesis as valid parent
         assert_eq!(rx.try_recv(), Ok(genesis));
-    }
-
-    #[test]
-    fn parent_ready_finalized() {
-        let mut windows = Slot::windows();
-        let window2 = windows.nth(1).unwrap();
-        let window3 = windows.next().unwrap();
-        let window4 = windows.next().unwrap();
-        let window5 = windows.next().unwrap();
-        let mut tracker = ParentReadyTracker::default();
-
-        // basic case where finalized slot is first in its window
-        let block = random_block_id(window2.first_slot_in_window());
-        let parent = random_block_id(block.0.prev());
-        let event = FinalizationEvent {
-            finalized: Some(block.clone()),
-            implicitly_finalized: vec![parent.clone()],
-            implicitly_skipped: vec![],
-        };
-        let parents = tracker.handle_finalization(event);
-        assert_eq!(parents.len(), 1);
-        let parent_ready = &parents[0];
-        assert_eq!(parent_ready.0, block.0);
-        assert_eq!(parent_ready.1, parent);
-
-        // case where an entire window is skipped between parent and finalized block
-        let block = random_block_id(window4.first_slot_in_window());
-        let parent = random_block_id(window3.first_slot_in_window().prev());
-        let event = FinalizationEvent {
-            finalized: Some(block.clone()),
-            implicitly_finalized: vec![parent.clone()],
-            implicitly_skipped: window3.slots_in_window().collect(),
-        };
-        let parents = tracker.handle_finalization(event);
-        assert_eq!(parents.len(), 1);
-        let parent_ready = &parents[0];
-        assert_eq!(parent_ready.0, block.0);
-        assert_eq!(parent_ready.1, parent);
-
-        // case where finalized slot is NOT first in its window
-        let block = random_block_id(window5.first_slot_in_window().next());
-        let parent = random_block_id(block.0.prev());
-        let parent_parent = random_block_id(parent.0.prev());
-        let event = FinalizationEvent {
-            finalized: Some(block),
-            implicitly_finalized: vec![parent.clone(), parent_parent.clone()],
-            implicitly_skipped: vec![],
-        };
-        let parents = tracker.handle_finalization(event);
-        assert_eq!(parents.len(), 1);
-        let parent_ready = &parents[0];
-        assert_eq!(parent_ready.0, parent.0);
-        assert_eq!(parent_ready.1, parent_parent);
     }
 
     #[test]

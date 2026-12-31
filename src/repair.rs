@@ -8,6 +8,12 @@
 //! the leaves of this tree are the Merkle roots of each of the block's slices.
 //! Each repair response is accompanied by a Merkle proof and can thus be
 //! individually verified.
+//!
+//! The same requests and responses carry the validators' Ax public keys before they are
+//! needed (Section 5.2 of the white paper): a node asks for the keys of each validator it
+//! lacks, one slot at a time, and checks each answer by its Merkle path to the root the
+//! validator committed to. It asks the validator itself and two others, as any node that
+//! holds the keys can serve them.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
@@ -19,13 +25,17 @@ use log::{debug, trace, warn};
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::consensus::{DELTA, SharedBlockstore, SharedPool, ValidatorEpochInfo};
+use crate::crypto::ax::SlotKeysProof;
 use crate::crypto::merkle::{DoubleMerkleProof, DoubleMerkleTree, SliceRoot};
 use crate::crypto::{Hash, hash};
 use crate::disseminator::rotor::{SamplingStrategy, StakeWeightedSampler};
 use crate::network::{Network, RepairRequesterNetwork, RepairResponderNetwork};
 use crate::shredder::{Shred, ShredIndex, ValidatedShred};
 use crate::types::SliceIndex;
-use crate::{BlockId, ValidatorIndex};
+use crate::{BlockId, Slot, ValidatorIndex};
+
+/// Most requests for Ax public keys a node has outstanding at once.
+const AX_KEYS_IN_FLIGHT: usize = 256;
 
 /// Maximum time to wait for a response to a repair request.
 ///
@@ -41,6 +51,8 @@ pub enum RepairRequestType {
     SliceRoot(BlockId, SliceIndex),
     /// Request for shred, identified by block hash, slice index and shred index.
     Shred(BlockId, SliceIndex, ShredIndex),
+    /// Request for a validator's Ax public keys of one slot.
+    AxSlotKeys(ValidatorIndex, Slot),
 }
 
 impl RepairRequestType {
@@ -77,6 +89,9 @@ pub enum RepairResponse {
     SliceRoot(RepairRequestType, SliceRoot, DoubleMerkleProof),
     /// Response with a specific shred.
     Shred(RepairRequestType, Shred),
+    /// Response with a validator's Ax public keys of one slot, and their Merkle path to the
+    /// validator's root.
+    AxSlotKeys(RepairRequestType, Box<SlotKeysProof>),
     /// Negative acknowledgment indicating the requested data cannot be served.
     ///
     /// Sent when a node cannot fulfil a repair request.
@@ -92,6 +107,7 @@ impl RepairResponse {
             Self::LastSliceRoot(req_type, _, _, _)
             | Self::SliceRoot(req_type, _, _)
             | Self::Shred(req_type, _)
+            | Self::AxSlotKeys(req_type, _)
             | Self::Nack(req_type) => req_type,
         }
     }
@@ -212,6 +228,16 @@ where
                     shred.into_shred(),
                 ))
             }
+            RepairRequestType::AxSlotKeys(validator, slot) => {
+                let proof = self
+                    .epoch_info
+                    .ax_keys()?
+                    .slot_keys_proof(*validator, *slot)?;
+                Some(RepairResponse::AxSlotKeys(
+                    request.req_type.clone(),
+                    Box::new(proof),
+                ))
+            }
         }
     }
 
@@ -238,12 +264,21 @@ pub struct Repair<N: Network> {
     blockstore: SharedBlockstore,
     pool: SharedPool,
     slice_roots: BTreeMap<(BlockId, SliceIndex), SliceRoot>,
+    /// Index of the last slice of each block being repaired, proved by its block hash.
+    ///
+    /// Shreds are not signed and their header is not covered by the slice root, so a
+    /// repaired shred's last-slice flag is checked against this.
+    last_slices: BTreeMap<BlockId, SliceIndex>,
     outstanding_requests: BTreeMap<Hash, RepairRequestType>,
     /// Expiry times of outstanding requests, earliest first (min-heap via [`Reverse`]).
     request_timeouts: BinaryHeap<Reverse<(Instant, Hash)>>,
     network: N,
     sampler: StakeWeightedSampler,
     epoch_info: Arc<ValidatorEpochInfo>,
+    /// Offset in the epoch of the next slot to ask Ax public keys for.
+    ax_cursor: u64,
+    /// Requests for Ax public keys outstanding.
+    ax_in_flight: usize,
 }
 
 impl<N> Repair<N>
@@ -266,9 +301,12 @@ where
             blockstore,
             pool,
             slice_roots: BTreeMap::new(),
+            last_slices: BTreeMap::new(),
             outstanding_requests: BTreeMap::new(),
             request_timeouts: BinaryHeap::new(),
             network,
+            ax_cursor: 0,
+            ax_in_flight: 0,
             sampler,
             epoch_info,
         }
@@ -279,6 +317,7 @@ where
     /// Listens to incoming requests for blocks to repair on `self.repair_channel`.
     /// Initiates the corresponding repair process and handles ongoing repairs.
     pub async fn repair_loop(&mut self, mut repair_receiver: tokio::sync::mpsc::Receiver<BlockId>) {
+        self.request_ax_keys().await;
         loop {
             let next_timeout = self.request_timeouts.peek().map(|Reverse((t, _))| t);
             let sleep_duration = match next_timeout {
@@ -340,13 +379,21 @@ where
         let request_hash = response.request_type().hash();
 
         // check whether we are (still) waiting on response to this request
-        let Some(_) = self.outstanding_requests.remove(&request_hash) else {
+        // NOTE: The request stays outstanding until a valid response arrives, so a peer
+        // answering first with an invalid one cannot cancel it.
+        if !self.outstanding_requests.contains_key(&request_hash) {
             warn!("received repair response for unknown request {response:?}");
             return;
-        };
+        }
 
         match response {
+            RepairResponse::Nack(RepairRequestType::AxSlotKeys(..)) => {
+                // NOTE: Few nodes may hold the keys yet, and the validator itself was asked
+                // too, so this waits for the timeout rather than asking again at once.
+                trace!("received NACK for Ax public keys");
+            }
             RepairResponse::Nack(req_type) => {
+                self.outstanding_requests.remove(&request_hash);
                 debug!("received NACK for repair request {req_type:?}, retrying immediately");
                 if let Err(err) = self.send_request(req_type).await {
                     warn!("retrying NACKed repair request failed: {err}");
@@ -368,10 +415,12 @@ where
                     warn!("repair response (LastSliceRoot) with invalid proof");
                     return;
                 }
+                self.outstanding_requests.remove(&request_hash);
 
                 // store slice Merkle root
                 self.slice_roots
                     .insert((block_id.clone(), last_slice), root);
+                self.last_slices.insert(block_id.clone(), last_slice);
 
                 // issue next requests
                 // TODO: do not request last slice root again
@@ -394,6 +443,7 @@ where
                     warn!("repair response (SliceRoot) with invalid proof");
                     return;
                 }
+                self.outstanding_requests.remove(&request_hash);
 
                 // store slice Merkle root
                 self.slice_roots.insert((block_id.clone(), slice), root);
@@ -406,6 +456,25 @@ where
                         warn!("sending Shred repair request failed: {err}");
                     }
                 }
+            }
+            RepairResponse::AxSlotKeys(req_type, proof) => {
+                let RepairRequestType::AxSlotKeys(validator, slot) = req_type else {
+                    warn!("repair response (AxSlotKeys) to mismatching request {req_type:?}");
+                    return;
+                };
+                let Some(keys) = self.epoch_info.ax_keys() else {
+                    return;
+                };
+                if let Err(err) = keys.insert_slot(validator, slot, &proof) {
+                    warn!("repair response (AxSlotKeys) with invalid keys: {err}");
+                    return;
+                }
+                self.outstanding_requests.remove(&request_hash);
+                self.ax_in_flight = self.ax_in_flight.saturating_sub(1);
+                if keys.has_public_keys(validator) {
+                    debug!("received the Ax public keys of validator {validator}");
+                }
+                self.request_ax_keys().await;
             }
             RepairResponse::Shred(req_type, shred) => {
                 // check validity of response
@@ -424,17 +493,20 @@ where
                 let Some(root) = self.slice_roots.get(&(block_id.clone(), slice)) else {
                     unreachable!("issued repair request (Shred) before knowing slice root");
                 };
-                let leader_pk = &self.epoch_info.epoch_info().leader(*slot).pubkey;
-                // shred for the wrong slice root, don't even try to verify signature
-                if &shred.slice_root() != root {
+                // NOTE: Shreds are not signed. The slice root, proved against the block hash,
+                // authenticates the shred's data and index; the last-slice flag is checked
+                // against the last slice proved the same way.
+                let validated = ValidatedShred::new(shred);
+                if validated.slice_root() != root {
                     warn!("repair response (Shred) with slice root not matching proved slice root");
                     return;
                 }
-                // have no commitment cache for repair, always verify signature (i.e. `None` here)
-                let Ok(validated) = ValidatedShred::try_new(shred, None, leader_pk) else {
-                    warn!("repair response (Shred) with invalid Merkle proof or signature");
+                let is_last = self.last_slices.get(block_id) == Some(&slice);
+                if validated.payload().header.is_last != is_last {
+                    warn!("repair response (Shred) with a wrong last-slice flag");
                     return;
-                };
+                }
+                self.outstanding_requests.remove(&request_hash);
 
                 // store shred
                 let res = self
@@ -444,7 +516,9 @@ where
                     .add_shred_from_repair(block_hash.clone(), validated)
                     .await;
                 if let Ok(Some(block_info)) = res {
-                    assert_eq!(block_info.hash, *block_hash);
+                    // NOTE: Every slice root is proved against the block hash, so the block
+                    // put together from them has that hash.
+                    debug_assert_eq!(&block_info.hash, block_hash);
                     self.pool
                         .write()
                         .await
@@ -460,11 +534,49 @@ where
         }
     }
 
+    /// Asks for the Ax public keys of validators whose keys this node lacks, slot by slot,
+    /// keeping about [`AX_KEYS_IN_FLIGHT`] requests outstanding.
+    ///
+    /// It asks for one slot of every such validator before the next slot, so that the keys
+    /// of the epoch's first slots, which consensus needs first, arrive first. Lost requests
+    /// are sent again when they time out, like all repair requests.
+    async fn request_ax_keys(&mut self) {
+        let Some(keys) = self.epoch_info.ax_keys() else {
+            return;
+        };
+        let roots = keys.roots();
+        let (first_slot, num_slots) = (roots.first_slot(), roots.num_slots());
+        let own = self.epoch_info.own_id();
+        let lacking: Vec<_> = (0..roots.num_validators() as u64)
+            .map(ValidatorIndex::new)
+            .filter(|v| *v != own && !keys.has_public_keys(*v))
+            .collect();
+        let mut requests = Vec::new();
+        while !lacking.is_empty()
+            && self.ax_cursor < num_slots
+            && self.ax_in_flight < AX_KEYS_IN_FLIGHT
+        {
+            let slot = Slot::new(first_slot.inner().saturating_add(self.ax_cursor));
+            self.ax_cursor = self.ax_cursor.saturating_add(1);
+            for validator in &lacking {
+                self.ax_in_flight = self.ax_in_flight.saturating_add(1);
+                requests.push(RepairRequestType::AxSlotKeys(*validator, slot));
+            }
+        }
+        for request in requests {
+            if let Err(err) = self.send_request(request).await {
+                warn!("sending AxSlotKeys repair request failed: {err}");
+            }
+        }
+    }
+
     #[hotpath::measure]
     async fn send_request(&mut self, req_type: RepairRequestType) -> std::io::Result<()> {
         let hash = req_type.hash();
 
-        let expiry = Instant::now() + REPAIR_TIMEOUT;
+        let expiry = Instant::now()
+            .checked_add(REPAIR_TIMEOUT)
+            .expect("the repair timeout is a few seconds");
         self.outstanding_requests
             .insert(hash.clone(), req_type.clone());
         self.request_timeouts.retain(|Reverse((_, h))| h != &hash);
@@ -476,6 +588,12 @@ where
         };
         // HACK: magic number to fix high-failure scenarios
         let mut to_all = HashSet::new();
+        if let RepairRequestType::AxSlotKeys(validator, _) = &request.req_type {
+            let epoch = self.epoch_info.epoch_info();
+            if validator.as_usize() < epoch.validators().len() {
+                to_all.insert(epoch.validator(*validator).repair_responder_address);
+            }
+        }
         for _ in 0..10 {
             to_all.insert(self.pick_random_peer());
             if to_all.len() == 3 {
@@ -506,8 +624,8 @@ mod tests {
     use super::*;
     use crate::ValidatorIndex;
     use crate::consensus::{BlockstoreImpl, EpochInfo, PoolImpl};
+    use crate::crypto::ax::{AxEpochRoots, AxMessage};
     use crate::crypto::merkle::GENESIS_BLOCK_HASH;
-    use crate::crypto::signature::SecretKey;
     use crate::network::simulated::SimulatedNetworkCore;
     use crate::network::{SimulatedNetwork, localhost_ip_sockaddr};
     use crate::shredder::TOTAL_SHREDS;
@@ -529,15 +647,12 @@ mod tests {
         /// Validator 0's network endpoint for handling repair responses
         /// (sends [`RepairRequest`] messages, receives [`RepairResponse`] messages).
         v0_reply_net: SimulatedNetwork<RepairRequest, RepairResponse>,
-        leader_sk: SecretKey,
     }
 
     async fn setup() -> TestContext {
         // create EpochInfo for 2 validators and the corresponding network
         let (_, epoch_info) = generate_validators(2);
-        let leader_key = SecretKey::new(&mut rand::rng());
         let mut validators = epoch_info.validators().to_vec();
-        validators[0].pubkey = leader_key.to_pk();
         validators[0].repair_requester_address = localhost_ip_sockaddr(0);
         validators[0].repair_responder_address = localhost_ip_sockaddr(1);
         validators[1].repair_requester_address = localhost_ip_sockaddr(2);
@@ -589,33 +704,129 @@ mod tests {
             blockstore,
             v0_request_net: v0_repair_responder_network,
             v0_reply_net: v0_repair_requester_network,
-            leader_sk: leader_key,
+        }
+    }
+
+    /// Nodes that start with only their own Ax public keys and everyone's roots receive
+    /// all others' keys through repair, and can serve the keys they received.
+    #[tokio::test]
+    async fn ax_keys_are_exchanged() {
+        const NODES: u64 = 3;
+        const SLOTS: u64 = 40;
+        let (signers, epoch_info) = generate_validators(NODES);
+        let mut validators = epoch_info.validators().to_vec();
+        for (i, v) in validators.iter_mut().enumerate() {
+            v.repair_requester_address = localhost_ip_sockaddr(2 * i as u16);
+            v.repair_responder_address = localhost_ip_sockaddr(2 * i as u16 + 1);
+        }
+        let public_keys: Vec<_> = signers
+            .iter()
+            .map(|signer| Arc::new(signer.epoch_public_keys(Slot::genesis(), SLOTS)))
+            .collect();
+        let roots = public_keys.iter().map(|keys| keys.root()).collect();
+        let cluster = signers[0].cluster();
+        let roots = AxEpochRoots::new(cluster, Slot::genesis(), SLOTS, roots);
+        let epoch = Arc::new(EpochInfo::new(validators).with_ax_roots(roots));
+
+        let core = Arc::new(SimulatedNetworkCore::new(1, 0.0, 0.0));
+        let mut nodes = Vec::new();
+        for i in 0..NODES {
+            let own = ValidatorIndex::new(i);
+            let node = Arc::new(ValidatorEpochInfo::new(own, Arc::clone(&epoch)));
+            let keys = node.ax_keys().unwrap();
+            keys.insert(own, Arc::clone(&public_keys[i as usize]))
+                .unwrap();
+            let requester = core.join_unlimited(ValidatorIndex::new(2 * i)).await;
+            let responder = core.join_unlimited(ValidatorIndex::new(2 * i + 1)).await;
+            let (blockstore_tx, blockstore_rx) = tokio::sync::mpsc::channel(100);
+            let blockstore: SharedBlockstore =
+                Arc::new(RwLock::new(BlockstoreImpl::new(blockstore_tx)));
+            let (pool_tx, pool_rx) = tokio::sync::mpsc::channel(100);
+            let (repair_tx, repair_rx) = tokio::sync::mpsc::channel(100);
+            let pool: SharedPool = Arc::new(RwLock::new(PoolImpl::new(
+                Arc::clone(&node),
+                pool_tx,
+                repair_tx.clone(),
+            )));
+            let mut repair =
+                Repair::new(Arc::clone(&blockstore), pool, requester, Arc::clone(&node));
+            tokio::spawn(async move {
+                repair.repair_loop(repair_rx).await;
+                drop((blockstore_rx, pool_rx, repair_tx));
+            });
+            let handler = RepairRequestHandler::new(Arc::clone(&node), blockstore, responder);
+            tokio::spawn(async move { handler.run().await });
+            nodes.push(node);
+        }
+
+        let all = |nodes: &[Arc<ValidatorEpochInfo>]| {
+            nodes.iter().all(|node| {
+                (0..NODES).all(|v| {
+                    node.ax_keys()
+                        .unwrap()
+                        .has_public_keys(ValidatorIndex::new(v))
+                })
+            })
+        };
+        for _ in 0..100 {
+            if all(&nodes) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            all(&nodes),
+            "every node holds every validator's Ax public keys"
+        );
+        // and the keys received are the ones committed to
+        let keys = nodes[0].ax_keys().unwrap();
+        for v in 1..NODES {
+            let v = ValidatorIndex::new(v);
+            let slot = Slot::new(17);
+            let proof = keys.slot_keys_proof(v, slot).unwrap();
+            let signature = signers[v.as_usize()]
+                .sign(slot, AxMessage::SkipVote)
+                .unwrap();
+            assert_eq!(
+                signature.verify_with_proof(keys.roots(), &proof, v, slot, AxMessage::SkipVote),
+                Ok(())
+            );
         }
     }
 
     #[tokio::test]
     async fn repair_tiny_block() {
-        repair_block(1).await;
+        repair_block(1, false).await;
     }
 
     #[tokio::test]
     async fn repair_regular_block() {
-        repair_block(10).await;
+        repair_block(10, false).await;
     }
 
     #[tokio::test]
     #[ignore = "slow in debug mode; runs in release via `just test-sequential`"]
     async fn repair_large_block() {
-        repair_block(MAX_SLICES_PER_BLOCK).await;
+        repair_block(MAX_SLICES_PER_BLOCK, false).await;
     }
 
-    async fn repair_block(num_slices: usize) {
+    #[tokio::test]
+    async fn repair_ignores_wrong_last_slice_flags() {
+        // the slice root does not cover the header, so a responder can flip the flag
+        repair_block(1, true).await;
+        repair_block(3, true).await;
+    }
+
+    /// Repairs a block of `num_slices` slices, answering every request.
+    ///
+    /// With `flip_last`, every shred is first answered with a copy whose last-slice flag
+    /// is flipped, which repair must ignore.
+    async fn repair_block(num_slices: usize, flip_last: bool) {
         let ctx = setup().await;
 
         // create a block to repair
         let slot = Slot::genesis().next();
-        let (block_hash, merkle_tree, shreds) =
-            create_random_shredded_block(slot, num_slices, &ctx.leader_sk);
+        let (block_hash, merkle_tree, shreds) = create_random_shredded_block(slot, num_slices);
         let block_to_repair = (slot, block_hash);
 
         // ask repair instance to repair this block
@@ -681,7 +892,14 @@ mod tests {
                 assert!(shreds_requested.contains(&shred_index));
                 let req_type =
                     RepairRequestType::Shred(block_to_repair.clone(), slice, shred_index);
-                let response = RepairResponse::Shred(req_type, shred.into_shred());
+                let shred = shred.into_shred();
+                if flip_last {
+                    let mut flipped = shred.clone();
+                    flipped.payload_mut().header.is_last ^= true;
+                    let response = RepairResponse::Shred(req_type.clone(), flipped);
+                    ctx.v0_request_net.send(&response, port1).await.unwrap();
+                }
+                let response = RepairResponse::Shred(req_type, shred);
                 ctx.v0_request_net.send(&response, port1).await.unwrap();
             }
         }
@@ -761,7 +979,7 @@ mod tests {
 
         // create a block to repair
         let slot = Slot::genesis().next();
-        let (block_hash, _, shreds) = create_random_shredded_block(slot, SLICES, &ctx.leader_sk);
+        let (block_hash, _, shreds) = create_random_shredded_block(slot, SLICES);
         let block_to_repair = (slot, block_hash.clone());
 
         // ingest the block into blockstore

@@ -24,8 +24,10 @@ impl<'a> ValidatedShreds<'a> {
     /// Returns `None` if the input array contains:
     /// - no shreds at all,
     /// - a shred with the wrong type for the index,
-    /// - shreds of different sizes, or
-    /// - shreds with a zero or odd payload size.
+    /// - shreds of different sizes,
+    /// - shreds with a zero or odd payload size, or
+    /// - shreds with different [`SliceKey`](super::SliceKey)s, as for shreds of different
+    ///   slices or roots.
     ///
     /// # Panics
     ///
@@ -36,7 +38,7 @@ impl<'a> ValidatedShreds<'a> {
         data_shreds: usize,
         coding_shreds: usize,
     ) -> Option<Self> {
-        assert_eq!(data_shreds + coding_shreds, TOTAL_SHREDS);
+        assert_eq!(data_shreds.saturating_add(coding_shreds), TOTAL_SHREDS);
 
         // check all shred sizes match (also rejects an empty input)
         let any_shred = shreds.iter().flatten().next()?;
@@ -46,8 +48,9 @@ impl<'a> ValidatedShreds<'a> {
         if shred_size == 0 || !shred_size.is_multiple_of(2) {
             return None;
         }
+        let key = any_shred.key();
         for s in shreds.iter().flatten() {
-            if s.payload().data.len() != shred_size {
+            if s.payload().data.len() != shred_size || s.key() != key {
                 return None;
             }
         }
@@ -106,7 +109,10 @@ impl<'a> ValidatedShreds<'a> {
         let data_shreds = self.data_shreds;
         self.shreds.iter().skip(data_shreds).filter_map(move |s| {
             s.as_ref().map(|s| match &s.as_shred().payload_type {
-                ShredPayloadType::Coding(c) => (*c.shred_index - data_shreds, c.data.as_slice()),
+                ShredPayloadType::Coding(c) => {
+                    // NOTE: Coding shreds come after the data shreds.
+                    (c.shred_index.saturating_sub(data_shreds), c.data.as_slice())
+                }
                 // constructor ensures all shreds after data_shreds are coding
                 ShredPayloadType::Data(_) => panic!("should be a coding shred"),
             })
@@ -116,30 +122,27 @@ impl<'a> ValidatedShreds<'a> {
 
 #[cfg(test)]
 mod tests {
-    use rand::rng;
 
     use super::*;
-    use crate::crypto::signature::SecretKey;
     use crate::shredder::{DATA_SHREDS, MAX_DATA_PER_SLICE, RegularShredder, Shredder};
     use crate::types::slice::create_slice_with_invalid_txs;
 
     #[test]
     fn validity_tests() {
         let mut shredder = RegularShredder::default();
-        let sk = SecretKey::new(&mut rng());
         let slice = create_slice_with_invalid_txs(MAX_DATA_PER_SLICE);
 
         // there are data shreds in coding shred positions in the array
-        let shreds = shredder.shred(&slice, &sk).unwrap().map(Some);
+        let shreds = shredder.shred(&slice).unwrap().map(Some);
         assert!(ValidatedShreds::try_new(&shreds, 1, TOTAL_SHREDS - 1).is_none());
 
         // there are coding shreds in data shred positions in the array
-        let shreds = shredder.shred(&slice, &sk).unwrap().map(Some);
+        let shreds = shredder.shred(&slice).unwrap().map(Some);
         assert!(ValidatedShreds::try_new(&shreds, TOTAL_SHREDS - 1, 1).is_none());
 
         // mixing shreds of different sizes
         let small_slice = create_slice_with_invalid_txs(100);
-        let small_shreds = shredder.shred(&small_slice, &sk).unwrap().map(Some);
+        let small_shreds = shredder.shred(&small_slice).unwrap().map(Some);
         let mut shreds = shreds;
         shreds[0] = small_shreds[0].clone();
         assert!(

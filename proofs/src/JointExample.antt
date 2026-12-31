@@ -1,0 +1,536 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One execution that meets the hypotheses of all three proof models at once: `Run` (safety),
+-- `Live` (liveness without timing), and `Timing` with `Window` (liveness with timing), over the
+-- same validators, blocks, certs and first-round votes. So the three models' hypotheses can hold
+-- of one execution together. It does not show that one model's hypotheses follow from another's:
+-- each record's fields are still proved apart, here for this one execution.
+--
+-- Alice (stake 3) and Bob (stake 4) are correct, Mallory (stake 1) is byzantine and signs every
+-- statement. Block `n` is in slot `n` with parent `n - 1`; block 0 is the genesis block, and leader
+-- windows are four slots (`s / 4`). The correct validators vote to skip slot 0, the genesis
+-- block's, and to notarize and finalize the block of every later slot; Mallory votes to skip
+-- every slot. Every cert whose vote the correct validators signed is recorded at time 0. In time,
+-- Alice leads window 1 as in `TimingExample`.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from quantumglow.Certs use Assumption1, Execution
+from quantumglow.Liveness use
+    Live, approvable, both, every_timeout, notarized_same, notarizes_not_skips, notarizes_self
+from quantumglow.Safety use
+    Ancestor, Cert, Finalized, Node, Run, Statement, Vote, abstains, against, cert_vote, cert_θ,
+    fallback_cert, fast_cert, final, final_cert, is_notar, is_skip, notar, notar_cert,
+    notar_fallback, notar_or_fallback, notarizes, safety, skip, skip_cert, skip_fallback,
+    skip_or_fallback, skips
+from quantumglow.Stake use In, byzantine, here, stake_of, there, total
+from quantumglow.Sums use stake_of_mono
+from quantumglow.Timing use AfterGst, Ready, Timing, Window, correct_leader_finalizes
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a correct validator signs: a skip vote in slot 0, and the notarization and finalization
+-- of each later slot.
+unfoldable pub honest_signs : Statement → Bool
+honest_signs (notar b) = ltb 0 b
+honest_signs (notar_fallback b) = false
+honest_signs (notar_or_fallback b) = ltb 0 b
+honest_signs (skip s) = eqb s 0
+honest_signs (skip_fallback s) = false
+honest_signs (skip_or_fallback s) = eqb s 0
+honest_signs (final s) = ltb 0 s
+
+pub alice : Node
+alice = record { stake = 3; correct = true; signed = honest_signs }
+
+pub bob : Node
+bob = record { stake = 4; correct = true; signed = honest_signs }
+
+pub mallory : Node
+mallory = record { stake = 1; correct = false; signed = λ st. true }
+
+abbrev pub trio : List Node
+trio = [ alice, bob, mallory ]
+
+-- Correct validators sign as `honest_signs`.
+signs_as :
+    (u : Node) (st : Statement) → In u trio → u.correct ≡ true → u.signed st ≡ honest_signs st
+unfolding alice bob mallory
+signs_as u st here c = refl
+signs_as u st (there here) c = refl
+signs_as u st (there (there here)) c = absurd (false≢true c)
+signs_as u st (there (there (there i))) c = elim i [ ]
+
+-- Every validator signs what the correct ones do.
+signed_all : (u : Node) (st : Statement) → In u trio → honest_signs st ≡ true → u.signed st ≡ true
+unfolding alice bob mallory
+signed_all u st here e = e
+signed_all u st (there here) e = e
+signed_all u st (there (there here)) e = refl
+signed_all u st (there (there (there i))) e = elim i [ ]
+
+or_false : (x : Bool) → x ≡ (x || false)
+or_false true = refl
+or_false false = refl
+
+and_false : (a : Bool) → (a && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+either_notar_of : (u : Node) (b : ℕ)
+    → In u trio
+    → u.signed (notar_or_fallback b) ≡ (u.signed (notar b) || u.signed (notar_fallback b))
+unfolding alice bob mallory honest_signs
+either_notar_of u b here = or_false (ltb 0 b)
+either_notar_of u b (there here) = or_false (ltb 0 b)
+either_notar_of u b (there (there here)) = refl
+either_notar_of u b (there (there (there i))) = elim i [ ]
+
+either_skip_of : (u : Node) (s : ℕ)
+    → In u trio
+    → u.signed (skip_or_fallback s) ≡ (u.signed (skip s) || u.signed (skip_fallback s))
+unfolding alice bob mallory honest_signs
+either_skip_of u s here = or_false (eqb s 0)
+either_skip_of u s (there here) = or_false (eqb s 0)
+either_skip_of u s (there (there here)) = refl
+either_skip_of u s (there (there (there i))) = elim i [ ]
+
+-- Slot numbers: zero or positive.
+pos_of : (b : ℕ) → eqb b 0 ≡ false → ltb 0 b ≡ true
+pos_of b e =
+    let n : b ≡ 0 → ⊥ = λ p. false≢true (sym e ∙ (eqb-eq-true_iff b 0).1 p) in
+    (ltb-eq-true_iff 0 b).1 (omega n)
+
+pub ne_of : (b : ℕ) → 0 < b → eqb b 0 ≡ false
+ne_of b p = go (eqb b 0) refl
+  where
+    go : (c : Bool) → eqb b 0 ≡ c → eqb b 0 ≡ false
+    go true e = absurd (omega (p, (eqb-eq-true_iff b 0).0 e))
+    go false e = e
+
+-- A correct validator's first-round vote in slot `s`.
+unfoldable pub honest_first : ℕ → Vote
+honest_first s = cond (eqb s 0) skips (notarizes s)
+
+-- Every node's: Mallory skips.
+unfoldable pub joint_first : Node → ℕ → Vote
+joint_first u s = cond u.correct (honest_first s) skips
+
+pub correct_first : (u : Node) (s : ℕ) → u.correct ≡ true → joint_first u s ≡ honest_first s
+unfolding joint_first
+correct_first u s c = subst (λ y. cond y (honest_first s) skips ≡ honest_first s) (sym c) refl
+
+-- Slot 0 is skipped, every other slot's block notarized.
+hf_cases : (s : ℕ)
+    → ((eqb s 0 ≡ true) × (honest_first s ≡ skips))
+      ⊎ ((eqb s 0 ≡ false) × (honest_first s ≡ notarizes s))
+unfolding honest_first
+hf_cases s = go (eqb s 0) refl
+  where
+    go : (c : Bool)
+        → eqb s 0 ≡ c
+        → ((eqb s 0 ≡ true) × (cond (eqb s 0) skips (notarizes s) ≡ skips))
+          ⊎ ((eqb s 0 ≡ false) × (cond (eqb s 0) skips (notarizes s) ≡ notarizes s))
+    go true e = inl (e, ap (λ y. cond y skips (notarizes s)) e)
+    go false e = inr (e, ap (λ y. cond y skips (notarizes s)) e)
+
+pub hf_pos : (s : ℕ) → 0 < s → honest_first s ≡ notarizes s
+unfolding honest_first
+hf_pos s p = ap (λ y. cond y skips (notarizes s)) (ne_of s p)
+
+-- The correct validators' notarization and skip signatures are their first-round votes.
+notar_first : (b : ℕ) → ltb 0 b ≡ is_notar b (honest_first b)
+unfolding honest_first
+notar_first b = elim (hf_cases b) [
+  | inl z ↦
+      let zero : b ≡ 0 = (eqb-eq-true_iff b 0).0 z.0 in
+      subst (λ x. ltb 0 x ≡ is_notar x (honest_first x)) (sym zero) refl
+  | inr n ↦ pos_of b n.0 ∙ sym (ap (is_notar b) n.1 ∙ notarizes_self b)
+]
+
+skip_first : (s : ℕ) → eqb s 0 ≡ is_skip (honest_first s)
+skip_first s = elim (hf_cases s) [
+  | inl z ↦ z.0 ∙ sym (ap is_skip z.1)
+  | inr n ↦ n.0 ∙ sym (ap is_skip n.1)
+]
+
+-- A cert is recorded, at time 0, when the correct validators signed its vote.
+unfoldable pub joint_recorded : Cert → Option ℕ
+joint_recorded c = cond (honest_signs (cert_vote c)) (some 0) none
+
+recorded_signed : (c : Cert) (t : ℕ) → joint_recorded c ≡ some t → honest_signs (cert_vote c) ≡ true
+unfolding joint_recorded
+recorded_signed c t e = go (honest_signs (cert_vote c)) refl
+  where
+    go : (y : Bool) → honest_signs (cert_vote c) ≡ y → honest_signs (cert_vote c) ≡ true
+    go true q = q
+    go false q = absurd (none-ne-some t (sym (ap (λ y. cond y (some 0) none) q) ∙ e))
+
+θ_bounds : (c : Cert) → (0 < cert_θ c) × (cert_θ c ≤ 100)
+θ_bounds (notar_cert b) = (omega, omega)
+θ_bounds (fallback_cert b) = (omega, omega)
+θ_bounds (skip_cert s) = (omega, omega)
+θ_bounds (final_cert s) = (omega, omega)
+θ_bounds (fast_cert b) = (omega, omega)
+
+total_eight : total trio ≡ 8
+unfolding total alice bob mallory
+total_eight = refl
+
+all_stake : stake_of (λ u. true) trio ≡ 8
+unfolding stake_of alice bob mallory
+all_stake = refl
+
+no_stake : stake_of (λ u. false) trio ≡ 0
+unfolding stake_of
+no_stake = refl
+
+byzantine_one : stake_of (λ u. not u.correct) trio ≡ 1
+unfolding stake_of alice bob mallory
+byzantine_one = refl
+
+-- A statement the correct validators signed has the signatures of all stake.
+all_signed : (c : Cert)
+    → honest_signs (cert_vote c) ≡ true
+    → cert_θ c * total trio ≤ 100 * stake_of (λ u. u.signed (cert_vote c)) trio
+unfolding total alice bob mallory
+all_signed c e =
+    omega
+      (stake_of_mono (λ u. true) (λ u. u.signed (cert_vote c)) trio
+          λ u m t. signed_all u (cert_vote c) m e,
+        all_stake, total_eight, (θ_bounds c).1)
+
+pub joint_exec : Cert → Execution trio
+joint_exec c = record {
+  θ = cert_θ c;
+  vote = cert_vote c;
+  approval = cert_vote c;
+  recorded = λ u. joint_recorded c;
+  approved_before = λ v t u. false;
+  records_on = λ v t m cv r. inl (all_signed c (recorded_signed c t r));
+  approves_after = λ v t u m cu e. absurd (false≢true e);
+}
+
+-- Only a cert whose vote the correct validators signed has their votes.
+correct_votes : (c : Cert)
+    → cert_θ c * total trio ≤ 100 * stake_of (λ w. w.signed (cert_vote c) && w.correct) trio
+    → (t : ℕ) × (joint_recorded c ≡ some t)
+unfolding joint_recorded total alice bob mallory
+correct_votes c v = go (honest_signs (cert_vote c)) refl
+  where
+    go : (y : Bool)
+        → honest_signs (cert_vote c) ≡ y
+        → (t : ℕ) × (cond (honest_signs (cert_vote c)) (some 0) none ≡ some t)
+    go true q = (0, ap (λ y. cond y (some 0) none) q)
+    go false q = absurd (
+        omega (v, total_eight, no_stake, (θ_bounds c).0,
+          stake_of_mono (λ w. w.signed (cert_vote c) && w.correct) (λ w. false) trio
+            λ w m e. let p = both _ _ e in sym q ∙ sym (signs_as w (cert_vote c) m p.1) ∙ p.0))
+
+strong_approvable : (c : Cert)
+    → 60 * total trio ≤ 100 * stake_of (λ w. approvable c && w.correct) trio
+    → approvable c ≡ true
+unfolding approvable stake_of total alice bob mallory
+strong_approvable (notar_cert b) h = refl
+strong_approvable (fallback_cert b) h = refl
+strong_approvable (skip_cert s) h = refl
+strong_approvable (final_cert s) h = absurd (omega h)
+strong_approvable (fast_cert b) h = absurd (omega h)
+
+-- A cast vote is not `abstains`.
+cast : Vote → Bool
+cast abstains = false
+cast skips = true
+cast (notarizes x) = true
+
+-- `not x` holds of a Bool that is not true.
+not_of : (x : Bool) → (x ≡ true → ⊥) → not x ≡ true
+not_of true n = absurd (n refl)
+not_of false n = refl
+
+-- In a slot past 0, only Mallory's vote is against the block, so SafeToSkip fails.
+against_le : (s : ℕ) → 0 < s → stake_of (λ w. against s (joint_first w s)) trio ≤ 1
+against_le s p = omega (byzantine_one,
+    stake_of_mono (λ w. against s (joint_first w s)) (λ w. not w.correct) trio
+      λ w m e. not_of w.correct λ c.
+        false≢true
+          (sym (ap (against s) (correct_first w s c ∙ hf_pos s p) ∙ ap not (notarizes_self s)) ∙ e))
+
+-- Correct validators' first-round votes in slot `s` past 0.
+pub honest_votes : (w : Node) (s : ℕ) → w.correct ≡ true → 0 < s → joint_first w s ≡ notarizes s
+honest_votes w s c p = correct_first w s c ∙ hf_pos s p
+
+-- The parent of a notarized block: the genesis block, or a block of a slot past 0.
+parent_cases : (b : ℕ) → (b - 1 ≡ 0) ⊎ (ltb 0 (b - 1) ≡ true)
+parent_cases b = go (eqb (b - 1) 0) refl
+  where
+    go : (c : Bool) → eqb (b - 1) 0 ≡ c → (b - 1 ≡ 0) ⊎ (ltb 0 (b - 1) ≡ true)
+    go true e = inl ((eqb-eq-true_iff (b - 1) 0).0 e)
+    go false e = inr (pos_of (b - 1) e)
+
+-- No view of slot 0 is SafeToNotar: all its votes are skips.
+zero_not_safe : (b : ℕ) → quantumglow.Safety.SafeToNotar trio (λ w. joint_first w 0) b → ⊥
+unfolding stake_of total alice bob mallory joint_first honest_first
+zero_not_safe b h = elim h [ inl x ↦ omega x | inr x ↦ omega x.1 ]
+
+pub joint_run : Run trio
+unfolding honest_signs joint_recorded joint_exec
+joint_run = record {
+  slot = λ b. b;
+  parent = λ b. b - 1;
+  win = λ s. s / 4;
+  genesis = 0;
+  genesis_slot = refl;
+  exec = joint_exec;
+  exec_θ = λ c. refl;
+  exec_vote = λ c. refl;
+  either_notar = either_notar_of;
+  either_skip = either_skip_of;
+  first = joint_first;
+  notar_signed = λ u b m c.
+      signs_as u (notar b) m c ∙ notar_first b ∙ sym (ap (is_notar b) (correct_first u b c));
+  skip_signed =
+      λ u s m c. signs_as u (skip s) m c ∙ skip_first s ∙ sym (ap is_skip (correct_first u s c));
+  view = λ v s u. joint_first u s;
+  view_genuine = λ v u s m c. inr refl;
+  final_no_fallback = λ u b m c.
+      ap (λ x. x && u.signed (notar_fallback b)) (signs_as u (final b) m c)
+      ∙ ap (λ x. ltb 0 b && x) (signs_as u (notar_fallback b) m c)
+      ∙ and_false (ltb 0 b);
+  final_no_skip_fallback = λ u s m c.
+      ap (λ x. x && u.signed (skip_fallback s)) (signs_as u (final s) m c)
+      ∙ ap (λ x. ltb 0 s && x) (signs_as u (skip_fallback s) m c)
+      ∙ and_false (ltb 0 s);
+  final_notarized = λ u s m c e.
+      let p : ltb 0 s ≡ true = sym (signs_as u (final s) m c) ∙ e in
+      (s, refl, honest_votes u s c ((ltb-eq-true_iff 0 s).0 p), (0,
+        ap (λ x. cond x (some 0) none) p));
+  safe_to_notar = λ u b m c e. absurd (false≢true (sym (signs_as u (notar_fallback b) m c) ∙ e));
+  safe_to_skip = λ u s m c e. absurd (false≢true (sym (signs_as u (skip_fallback s) m c) ∙ e));
+  notar_in_window = λ u b m c e nf.
+      let pos = (ltb-eq-true_iff 0 b).0 (sym (signs_as u (notar b) m c) ∙ e) in
+      (omega pos,
+        elim (parent_cases b) [ inl q ↦ inr q | inr p ↦ inl (signs_as u (notar (b - 1)) m c ∙ p) ]);
+  notar_after_parent_ready = λ u b m c e fs.
+      let pos = (ltb-eq-true_iff 0 b).0 (sym (signs_as u (notar b) m c) ∙ e) in
+      (omega pos,
+        elim (parent_cases b) [
+          | inl q ↦ inr (inr q)
+          | inr p ↦ inl (0, ap (λ x. cond x (some 0) none) p)
+        ],
+        λ s lo hi. absurd (omega (lo, hi)));
+}
+
+pub joint_live : Live trio
+unfolding approvable honest_signs joint_exec cast
+joint_live = record {
+  slot = λ b. b;
+  parent = λ b. b - 1;
+  genesis = 0;
+  genesis_slot = refl;
+  exec = joint_exec;
+  exec_θ = λ c. refl;
+  exec_vote = λ c. refl;
+  either_notar = either_notar_of;
+  either_skip = either_skip_of;
+  first = joint_first;
+  notar_signed = λ u b m c.
+      signs_as u (notar b) m c ∙ notar_first b ∙ sym (ap (is_notar b) (correct_first u b c));
+  skip_signed =
+      λ u s m c. signs_as u (skip s) m c ∙ skip_first s ∙ sym (ap is_skip (correct_first u s c));
+  first_in_slot = λ u s b m c e. elim (hf_cases s) [
+    | inl z ↦ absurd (notarizes_not_skips b (sym e ∙ correct_first u s c ∙ z.1))
+    | inr n ↦ sym (notarized_same s b (sym n.1 ∙ sym (correct_first u s c) ∙ e))
+  ];
+  view = λ v s u. joint_first u s;
+  view_complete = λ v u s mv cv mu cu. refl;
+  timeout = λ u s. true;
+  its_over = λ u s. false;
+  approves = λ u c. approvable c;
+  strong = λ u c. approvable c;
+  timeouts_set = λ u k s b m c x y z i. refl;
+  genesis_timeouts = λ u s m c i. refl;
+  votes_on_timeout = λ u s m c t e. elim (hf_cases s) [
+    | inl z ↦ std.Bool.true≢false (ap cast (sym z.1 ∙ sym (correct_first u s c) ∙ e))
+    | inr n ↦ std.Bool.true≢false (ap cast (sym n.1 ∙ sym (correct_first u s c) ∙ e))
+  ];
+  its_over_notarized = λ u s m c e. absurd (false≢true e);
+  skip_fallback_on = λ u s x m c e safe io. elim (hf_cases s) [
+    | inl z ↦ absurd (notarizes_not_skips x (sym e ∙ correct_first u s c ∙ z.1))
+    | inr n ↦
+        let p : 0 < s = (ltb-eq-true_iff 0 s).0 (pos_of s n.0) in
+        absurd (omega (safe s, against_le s p, total_eight))
+  ];
+  notar_fallback_on = λ u b m c va vb safe pc io. elim (hf_cases b) [
+    | inl z ↦
+        let zero : b ≡ 0 = (eqb-eq-true_iff b 0).0 z.0 in
+        absurd (
+          zero_not_safe b
+            (subst (λ y. quantumglow.Safety.SafeToNotar trio (λ w. joint_first w y) b) zero safe))
+    | inr n ↦ absurd (vb (correct_first u b c ∙ n.1))
+  ];
+  notar_in_window = λ u b m c e nf.
+      let pos = (ltb-eq-true_iff 0 b).0 (sym (signs_as u (notar b) m c) ∙ e) in
+      (omega pos,
+        elim (parent_cases b) [ inl q ↦ inr q | inr p ↦ inl (signs_as u (notar (b - 1)) m c ∙ p) ]);
+  records_weak = λ u c m cu v. correct_votes c v;
+  approves_recorded = λ u c t ap m cu r. ap;
+  records_strong = λ u c m cu h. strong_approvable c h;
+}
+
+-- In time, as in `TimingExample`: Alice leads window 1; a node sets the window's timeouts at 9,
+-- Bob at 10.
+unfoldable pub set_at : Node → ℕ
+set_at w = cond (eqb 4 w.stake) 10 9
+
+set_range : (b : Bool) → (9 ≤ cond b 10 9) × (cond b 10 9 ≤ 10)
+set_range true = (omega, omega)
+set_range false = (omega, omega)
+
+pub set_ge : (w : Node) → 9 ≤ set_at w
+unfolding set_at
+set_ge w = (set_range (eqb 4 w.stake)).0
+
+pub set_le : (w : Node) → set_at w ≤ 10
+unfolding set_at
+set_le w = (set_range (eqb 4 w.stake)).1
+
+pub leb_of : (m n : ℕ) → m ≤ n → leb m n ≡ true
+leb_of m n h = (leb-eq-true_iff m n).1 h
+
+pub of_leb : (m n : ℕ) → leb m n ≡ true → m ≤ n
+of_leb m n e = (leb-eq-true_iff m n).0 e
+
+pub all_or_none :
+    (x : Bool) (θ : ℕ) → 0 < θ → θ * total trio ≤ 100 * stake_of (λ u. x) trio → x ≡ true
+unfolding total stake_of alice bob mallory
+all_or_none true θ p h = refl
+all_or_none false θ p h = absurd (omega (p, h))
+
+pub all_pass : (x : Bool) → x ≡ true → 60 * total trio ≤ 100 * stake_of (λ u. x) trio
+unfolding total stake_of alice bob mallory
+all_pass true e = omega
+all_pass false e = absurd (false≢true e)
+
+unfoldable pub joint_timing : Timing trio
+unfolding set_at
+joint_timing = record {
+  slot = λ b. b;
+  genesis = 0;
+  genesis_slot = refl;
+  gst = 5;
+  Δ = 2;
+  approved = λ u c t. leb 8 t;
+  holds = λ w u c t. leb (set_at w) t;
+  strong = λ w c t. leb (set_at w) t;
+  delivered = λ u w c t mu cu mw cw g a. leb_of (set_at w) (t + 2) (omega (of_leb 8 t a, set_le w));
+  authentic = λ u w c t mu cu h. leb_of 8 t (omega (of_leb (set_at w) t h, set_ge w));
+  approves_on = λ w c t mw cw h.
+      leb_of 8 t
+        (omega (of_leb (set_at w) t (all_or_none (leb (set_at w) t) 20 omega h), set_ge w));
+  strong_on = λ w c t mw cw h. all_or_none (leb (set_at w) t) 60 omega h;
+  strong_needs = λ w c t mw cw s. all_pass (leb (set_at w) t) s;
+}
+
+pub ready_at : (w : Node) → Ready trio joint_timing w 1 0 (set_at w)
+unfolding joint_timing
+ready_at w = (inr refl, omega, λ i lo hi. leb_of (set_at w) (set_at w) omega)
+
+pub ready_after : (w : Node) (b t : ℕ) → Ready trio joint_timing w 1 b t → set_at w ≤ t
+unfolding joint_timing
+ready_after w b t r = elim r.0 [
+  | inl s ↦ of_leb (set_at w) t s
+  | inr e ↦ of_leb (set_at w) t (r.2 1 (omega e) omega)
+]
+
+-- A correct node votes for the block of a slot in window 1.
+pub window_votes :
+    (w : Node) (i : ℕ) → In w trio → w.correct ≡ true → 4 ≤ i → joint_first w i ≡ notarizes i
+window_votes w i m c le = honest_votes w i c (omega le)
+
+unfoldable pub joint_window : Window trio joint_timing 1
+unfolding joint_timing set_at alice
+joint_window = record {
+  leader = alice;
+  leader_in = here;
+  leader_correct = refl;
+  block = λ i. i;
+  parent = 0;
+  Δblock = 1;
+  Δtimeout = 8;
+  margin = omega;
+  Δblock_pos = omega;
+  set = set_at;
+  set_ready = λ w m c. (0, ready_at w);
+  set_first = λ w b t m c r. ready_after w b t r;
+  leader_parent = ready_at alice;
+  received = λ w i. set_at w + i - 3;
+  rotor = λ w i m c ins. omega (ins, set_le w);
+  first = joint_first;
+  step = λ w i. i;
+  at = λ w n. set_at w + n - 3;
+  at_mono = λ w n n' m c le. omega;
+  valid =
+      λ w i x m c ins e. sym (notarized_same i x (sym (window_votes w i m c (omega ins.0)) ∙ e));
+  chain = λ w i m c ins lt e. window_votes w (i - 1) m c (omega lt);
+  notar_by = λ w i T m c ins r cond. (inl (window_votes w i m c (omega ins.0)), r);
+  skip_cause = λ w i m c ins e.
+      absurd (notarizes_not_skips i (sym (window_votes w i m c (omega ins.0)) ∙ e));
+  fast_final = λ w i. true;
+  fast_on = λ w i m c h. refl;
+}
+
+-- The fields the models share coincide.
+pub joint_agrees :
+    (joint_run.slot ≡ joint_live.slot)
+    × (joint_run.parent ≡ joint_live.parent)
+    × (joint_run.genesis ≡ joint_live.genesis)
+    × (joint_run.exec ≡ joint_live.exec)
+    × (joint_run.first ≡ joint_live.first)
+    × (joint_run.view ≡ joint_live.view)
+    × (joint_timing.slot ≡ joint_live.slot)
+    × (joint_timing.genesis ≡ joint_live.genesis)
+    × (joint_window.first ≡ joint_live.first)
+    × ((i : ℕ) → joint_window.block i ≡ i)
+unfolding joint_run joint_live joint_timing joint_window
+joint_agrees = (refl, refl, refl, refl, refl, refl, refl, refl, refl, λ i. refl)
+
+-- Mallory holds 1 of 8 stake, under 20%.
+pub joint_assumption : Assumption1 trio
+unfolding byzantine total stake_of alice bob mallory
+joint_assumption = omega
+
+-- Safety: Alice finalizes block 1 and Bob block 2, so block 1 is an ancestor of block 2.
+pub joint_finalized_one : Finalized trio joint_assumption joint_run 1
+unfolding joint_run joint_exec joint_recorded honest_signs alice
+joint_finalized_one = inr ((alice, here, refl, 0, refl), (alice, here, refl, 0, refl))
+
+pub joint_finalized_two : Finalized trio joint_assumption joint_run 2
+unfolding joint_run joint_exec joint_recorded honest_signs bob
+joint_finalized_two = inr ((bob, there here, refl, 0, refl), (bob, there here, refl, 0, refl))
+
+pub joint_safety : Ancestor (λ b. b - 1) 1 2
+unfolding joint_run
+joint_safety =
+    safety trio joint_assumption joint_run 1 2 joint_finalized_one joint_finalized_two omega
+
+-- Liveness without timing: Bob sets the timeout of slot 100 (Lemma 71).
+pub joint_timeouts : joint_live.timeout bob 100 ≡ true
+unfolding bob
+joint_timeouts = every_timeout trio joint_live joint_assumption 100 bob (there here) refl
+
+pub joint_after_gst : AfterGst trio joint_timing 1 joint_window
+unfolding joint_timing joint_window
+joint_after_gst = λ w m c. omega (set_ge w)
+
+-- Liveness with timing: Bob votes for the block of slot 6 and fast-finalizes it (Theorem 4).
+pub joint_finalizes :
+    (joint_window.first bob 6 ≡ notarizes (joint_window.block 6))
+    × (joint_window.fast_final bob 6 ≡ true)
+unfolding joint_window bob
+joint_finalizes =
+    correct_leader_finalizes trio joint_timing 1 joint_window joint_assumption joint_after_gst 6
+      (omega, omega) bob (there here) refl

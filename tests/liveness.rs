@@ -1,6 +1,13 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Liveness of local clusters, with and without crashed validators.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "tests compute expected values freely"
+)]
+
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
@@ -126,7 +133,7 @@ async fn liveness_test_internal(num_nodes: usize, num_crashes: usize, should_suc
         let millis = rng.random_range(0..10_000);
         let delay = tokio::time::Duration::from_millis(millis);
         tokio::time::sleep(delay).await;
-        debug!("crashing node {}", id);
+        debug!("crashing node {id}");
         node_cancel_tokens[id].cancel();
     }
 

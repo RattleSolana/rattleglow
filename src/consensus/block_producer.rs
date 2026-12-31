@@ -15,9 +15,9 @@ use tokio::sync::oneshot;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::consensus::{SharedBlockstore, SharedPool, ValidatorEpochInfo};
+use crate::consensus::{NotarVote, SharedBlockstore, SharedPool, ValidatorEpochInfo};
+use crate::crypto::ax::AxSigner;
 use crate::crypto::merkle::{BlockHash, GENESIS_BLOCK_HASH};
-use crate::crypto::signature;
 use crate::network::{Network, TransactionNetwork};
 use crate::shredder::{MAX_DATA_PER_SLICE, RegularShredder, Shredder, ShredderPool, TOTAL_SHREDS};
 use crate::types::{Slice, SliceHeader, SliceIndex, SlicePayload, Slot};
@@ -30,9 +30,8 @@ use crate::{BlockId, Disseminator, MAX_TRANSACTION_SIZE};
 /// Receives transactions from clients via a [`Network`] instance and packs them into blocks.
 /// Finished blocks are shredded and disseminated via a [`Disseminator`] instance.
 pub(super) struct BlockProducer<D: Disseminator, T: Network> {
-    /// Own validator's secret key (used e.g. for block production).
-    /// This is not the same as the voting secret key, which is held by [`super::Votor`].
-    secret_key: signature::SecretKey,
+    /// Own Ax signer, for the commitment to each produced block (Definition 53).
+    voting_signer: Arc<AxSigner>,
     /// Other validators' info.
     epoch_info: Arc<ValidatorEpochInfo>,
 
@@ -69,7 +68,7 @@ where
 {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
-        secret_key: signature::SecretKey,
+        voting_signer: Arc<AxSigner>,
         epoch_info: Arc<ValidatorEpochInfo>,
         disseminator: Arc<D>,
         txs_receiver: T,
@@ -81,7 +80,7 @@ where
     ) -> Self {
         assert!(delta_block >= delta_first_slice);
         Self {
-            secret_key,
+            voting_signer,
             epoch_info,
             blockstore,
             pool,
@@ -340,7 +339,7 @@ where
             self.shredders
                 .checkout()
                 .expect("pool always has a shredder, block production is sequential")
-                .shred(&slice, &self.secret_key)
+                .shred(&slice)
                 .expect("shredding of valid slice should never fail"),
         );
         let (_header, payload) = slice.deconstruct();
@@ -352,11 +351,11 @@ where
         // that didn't make it out is recoverable by peers via repair — aborting
         // block production over a transient send error would needlessly stall
         // this leader.
-        let mut failed = 0;
+        let mut failed = 0_usize;
         let mut first_err = None;
         for s in shreds.iter() {
             if let Err(e) = self.disseminator.send(s.as_shred()).await {
-                failed += 1;
+                failed = failed.saturating_add(1);
                 first_err.get_or_insert(e);
             }
         }
@@ -383,6 +382,7 @@ where
                 // and the only alternative is proposing a truncated block that
                 // followers can never reconstruct. Crash loudly instead.
                 assert!(is_last, "block completed before its last slice");
+                self.send_block_commitment(slot, &block_info.hash).await;
                 let block_id = (slot, block_info.hash.clone());
                 self.pool
                     .write()
@@ -395,6 +395,27 @@ where
                 assert!(!is_last, "last slice did not complete the block");
                 Ok(None)
             }
+        }
+    }
+}
+
+impl<D, T> BlockProducer<D, T>
+where
+    D: Disseminator,
+    T: TransactionNetwork,
+{
+    /// Signs the commitment to the block and sends it through the relays (Definition 53).
+    ///
+    /// The commitment is the leader's notarization vote for the block, the same one
+    /// votor casts. So signing it uses no extra one-time key.
+    async fn send_block_commitment(&self, slot: Slot, hash: &BlockHash) {
+        let own_id = self.epoch_info.own_id();
+        let Some(vote) = NotarVote::new(slot, hash.clone(), &self.voting_signer, own_id) else {
+            warn!("not committing to own block in slot {slot}: its Ax key already signed");
+            return;
+        };
+        if let Err(err) = self.disseminator.send_commitment(&vote).await {
+            warn!("failed to send commitment to block in slot {slot}: {err}");
         }
     }
 }
@@ -450,7 +471,9 @@ where
     let parent_encoded_len = wincode::serialized_size(&parent)
         .expect("computing serialized size of parent should not fail")
         as usize;
-    let buffer_space = MAX_DATA_PER_SLICE - parent_encoded_len - 8;
+    let buffer_space = MAX_DATA_PER_SLICE
+        .checked_sub(parent_encoded_len.saturating_add(8))
+        .expect("a parent and a length prefix fit in a slice");
     let mut buffer = Vec::<u8>::with_capacity(buffer_space);
     let mut tx_count = 0u64;
     // reserve space for the length prefix
@@ -465,13 +488,13 @@ where
             res = txs_receiver.receive() => res,
         };
         let tx = res.expect("receiving tx");
-        tx_count += 1;
+        tx_count = tx_count.saturating_add(1);
         wincode::serialize_into(&mut buffer, &tx)
             .expect("serializing transaction into buffer should not fail");
 
         // if there is not enough space for another tx, break
         // +8 for the transaction length overhead
-        if buffer_space - buffer.len() < MAX_TRANSACTION_SIZE + 8 {
+        if buffer_space.saturating_sub(buffer.len()) < MAX_TRANSACTION_SIZE + 8 {
             break duration_left.saturating_sub(start_time.elapsed());
         }
     };
@@ -682,7 +705,6 @@ mod tests {
         delta_block: Duration,
         delta_first_slice: Duration,
     ) -> BlockProducer<MockDisseminator, UdpNetwork<Transaction, Transaction>> {
-        let secret_key = signature::SecretKey::new(&mut rand::rng());
         let (_, epoch_info) = generate_validators(11);
         let epoch_info = Arc::new(ValidatorEpochInfo::new(
             ValidatorIndex::new(0),
@@ -695,7 +717,7 @@ mod tests {
         let cancel_token = CancellationToken::new();
 
         BlockProducer::new(
-            secret_key,
+            Arc::new(crate::test_utils::test_ax_signer(0)),
             epoch_info,
             disseminator,
             txs_receiver,
@@ -741,6 +763,11 @@ mod tests {
         let mut disseminator = MockDisseminator::new();
         disseminator
             .expect_send()
+            .returning(|_| Box::pin(async { Ok(()) }));
+        // the leader commits to its block once, after the last slice (Definition 53)
+        disseminator
+            .expect_send_commitment()
+            .times(1)
             .returning(|_| Box::pin(async { Ok(()) }));
         let block_producer = setup(
             blockstore,
@@ -816,6 +843,11 @@ mod tests {
         let mut disseminator = MockDisseminator::new();
         disseminator
             .expect_send()
+            .returning(|_| Box::pin(async { Ok(()) }));
+        // the leader commits to its block once, after the last slice (Definition 53)
+        disseminator
+            .expect_send_commitment()
+            .times(1)
             .returning(|_| Box::pin(async { Ok(()) }));
         let block_producer = setup(
             blockstore,

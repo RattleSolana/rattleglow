@@ -1,0 +1,88 @@
+-- Copyright (c) Rattleglow contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Validators, their stake, and the stake of those that pass a test.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- A validator, with the statements it has signed. `signed s` is true if a valid signature of
+-- this validator on `s` exists anywhere: a node observes a subset of these.
+pub record Validator (S : Type 0) : Type 0 where
+  pub stake : ℕ
+  pub correct : Bool
+  pub signed : S → Bool
+
+-- `x` is an element of the list.
+pub data In {S : Type 0} (x : Validator S) : List (Validator S) → Type 0 where
+  here : {vs : List (Validator S)} → In x (x ∷ vs)
+  there : {y : Validator S} {vs : List (Validator S)} → In x vs → In x (y ∷ vs)
+
+mod _ {S : Type 0} where
+  -- The stake of the validators that pass the test `p`.
+  unfoldable pub stake_of : (Validator S → Bool) → List (Validator S) → ℕ
+  stake_of p [] = 0
+  stake_of p (v ∷ vs) = cond (p v) v.stake 0 + stake_of p vs
+
+  unfoldable pub total : List (Validator S) → ℕ
+  total [] = 0
+  total (v ∷ vs) = v.stake + total vs
+
+  -- The stake of the byzantine validators.
+  unfoldable pub byzantine : List (Validator S) → ℕ
+  byzantine [] = 0
+  byzantine (v ∷ vs) = cond v.correct 0 v.stake + byzantine vs
+
+-- One validator's part of `signers_le_correct_and_byzantine`.
+split_one : (a c : Bool) (s : ℕ) → cond a s 0 ≤ cond (a && c) s 0 + cond c 0 s
+split_one true true s = omega
+split_one true false s = omega
+split_one false true s = omega
+split_one false false s = omega
+
+-- One validator's part of `exclusive_le`.
+exclusive_one : (a b c : Bool) (s : ℕ)
+    → (c ≡ true → (a && b) ≡ false)
+    → cond a s 0 + cond b s 0 ≤ s + cond c 0 s
+exclusive_one true true true s h = absurd (true≢false (h refl))
+exclusive_one true true false s h = omega
+exclusive_one true false c s h = omega
+exclusive_one false true c s h = omega
+exclusive_one false false c s h = omega
+
+mod _ {S : Type 0} where
+  -- The stake of those who pass `p` is at most that of the correct ones who pass it, and all
+  -- byzantine stake.
+  pub signers_le_correct_and_byzantine : (p : Validator S → Bool) (vs : List (Validator S))
+      → stake_of p vs ≤ stake_of (λ v. p v && v.correct) vs + byzantine vs
+  unfolding stake_of byzantine
+  signers_le_correct_and_byzantine p [] = omega
+  signers_le_correct_and_byzantine p (v ∷ vs) =
+      omega (split_one (p v) v.correct v.stake, signers_le_correct_and_byzantine p vs)
+
+  -- Some validator passes a test whose stake is positive.
+  pub signer_of_positive : (p : Validator S → Bool) (vs : List (Validator S))
+      → 0 < stake_of p vs
+      → (v : Validator S) × In v vs × (p v ≡ true)
+  unfolding stake_of
+  signer_of_positive p [] h = absurd omega
+  signer_of_positive p (v ∷ vs) h = choose (p v) refl h (signer_of_positive p vs)
+    where
+      choose : (b : Bool)
+          → p v ≡ b
+          → 0 < cond b v.stake 0 + stake_of p vs
+          → (0 < stake_of p vs → (w : Validator S) × In w vs × (p w ≡ true))
+          → (w : Validator S) × In w (v ∷ vs) × (p w ≡ true)
+      choose true e h' rest = (v, here, e)
+      choose false e h' rest = let r = rest omega in (r.0, there r.1, r.2)
+
+  -- If no correct validator passes both tests, their stakes add up to at most all stake and the
+  -- byzantine stake once more, since byzantine validators may pass both.
+  pub exclusive_le : (p q : Validator S → Bool) (vs : List (Validator S))
+      → ((v : Validator S) → In v vs → v.correct ≡ true → (p v && q v) ≡ false)
+      → stake_of p vs + stake_of q vs ≤ total vs + byzantine vs
+  unfolding stake_of total byzantine
+  exclusive_le p q [] h = omega
+  exclusive_le p q (v ∷ vs) h = omega (exclusive_one (p v) (q v) v.correct v.stake (h v here),
+      exclusive_le p q vs λ w m. h w (there m))
